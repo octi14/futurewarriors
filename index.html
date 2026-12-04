@@ -254,11 +254,10 @@
         display: grid;
         grid-template-columns: var(--slot-lg) var(--slot-lg) var(--slot-lg);
         grid-template-areas:
-          ". amulet ."
           ". helmet ."
           "weapon armor offhand"
           "gloves belt pants"
-          "ring1 boots ring2";
+          ". boots .";
         gap: clamp(4px, 0.8vh, 8px) clamp(8px, 1.2vw, 14px);
         justify-content: center;
         justify-items: center;
@@ -309,8 +308,8 @@
           radial-gradient(ellipse 22% 16% at 72% 88%, #3a2818 0 60%, transparent 62%);
         filter: blur(0.2px);
       }
-      .pd-amulet, .pd-helmet, .pd-weapon, .pd-armor, .pd-offhand,
-      .pd-gloves, .pd-belt, .pd-pants, .pd-boots, .pd-ring1, .pd-ring2 {
+      .pd-helmet, .pd-weapon, .pd-armor, .pd-offhand,
+      .pd-gloves, .pd-belt, .pd-pants, .pd-boots {
         position: relative;
         z-index: 1;
         display: flex;
@@ -318,7 +317,6 @@
         align-items: center;
         gap: 4px;
       }
-      .pd-amulet { grid-area: amulet; }
       .pd-helmet { grid-area: helmet; }
       .pd-weapon { grid-area: weapon; }
       .pd-armor { grid-area: armor; }
@@ -327,8 +325,6 @@
       .pd-belt { grid-area: belt; }
       .pd-pants { grid-area: pants; }
       .pd-boots { grid-area: boots; }
-      .pd-ring1 { grid-area: ring1; }
-      .pd-ring2 { grid-area: ring2; }
       .eq-slot {
         width: var(--slot); height: var(--slot);
         border-radius: 6px;
@@ -529,6 +525,8 @@
       #tooltip .tt-name { font-size: 18px; font-weight: 700; line-height: 1.25; margin-bottom: 6px; }
       #tooltip .tt-meta { opacity: 0.7; text-transform: uppercase; font-size: 10px; margin-bottom: 8px; }
       #tooltip .tt-stat { margin: 2px 0; }
+      #tooltip .tt-attr { color: #e8dcc4; }
+      #tooltip .tt-mod { color: #8fd4ff; }
       #tooltip .tt-hint { margin-top: 8px; opacity: 0.55; font-size: 11px; }
       #view-btn {
         pointer-events: auto;
@@ -544,6 +542,56 @@
         cursor: pointer;
       }
       #view-btn[aria-pressed="true"] { background: rgba(90, 58, 28, 0.95); }
+      #torch-btn {
+        pointer-events: auto;
+        position: absolute; top: max(12px, env(safe-area-inset-top)); left: max(62px, calc(env(safe-area-inset-left) + 50px));
+        z-index: 6;
+        min-width: 44px; min-height: 44px;
+        padding: 0 10px;
+        border-radius: 4px;
+        border: 1px solid rgba(196, 165, 116, 0.55);
+        background: rgba(42, 28, 16, 0.9);
+        color: #e8dcc4;
+        font: 700 15px/1 "Cinzel", Palatino, serif;
+        cursor: pointer;
+      }
+      #torch-btn[aria-pressed="true"] { background: rgba(90, 58, 28, 0.95); color: #ffe7a8; }
+      #compass {
+        position: absolute;
+        top: max(10px, env(safe-area-inset-top));
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 6;
+        width: 56px; height: 56px;
+        pointer-events: none;
+      }
+      #compass-ring {
+        position: absolute; inset: 0;
+        border-radius: 50%;
+        border: 1px solid rgba(196, 165, 116, 0.7);
+        background: rgba(22, 16, 10, 0.72);
+        box-shadow: inset 0 0 0 1px rgba(0,0,0,.4);
+      }
+      #compass-rose {
+        position: absolute; inset: 0;
+        transform-origin: 50% 50%;
+      }
+      #compass-rose span {
+        position: absolute; left: 50%; top: 3px;
+        transform: translateX(-50%);
+        font: 700 11px/1 Cinzel, Palatino, serif;
+        color: #c9a227;
+      }
+      #compass-rose span.e { top: 50%; left: auto; right: 5px; transform: translateY(-50%); color: #d8c8a8; font-size: 9px; }
+      #compass-rose span.s { top: auto; bottom: 3px; color: #d8c8a8; font-size: 9px; }
+      #compass-rose span.w { top: 50%; left: 5px; right: auto; transform: translateY(-50%); color: #d8c8a8; font-size: 9px; }
+      #compass-needle {
+        position: absolute; left: 50%; top: -3px;
+        width: 0; height: 0; transform: translateX(-50%);
+        border-left: 5px solid transparent;
+        border-right: 5px solid transparent;
+        border-bottom: 8px solid #e8dcc4;
+      }
       #fps-cross {
         display: none;
         position: absolute; left: 50%; top: 50%;
@@ -563,6 +611,130 @@
         position: absolute; top: 12px; right: 12px;
         padding: 10px 14px; border-radius: 4px; font-size: 12px; line-height: 1.5;
         max-width: 240px; opacity: 0.9;
+      }
+      #geo-map {
+        position: absolute;
+        right: max(10px, env(safe-area-inset-right));
+        bottom: max(118px, calc(env(safe-area-inset-bottom) + 108px));
+        z-index: 6;
+        width: min(42vw, 148px);
+        pointer-events: auto;
+        cursor: pointer;
+        display: flex;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 4px;
+      }
+      #geo-place {
+        font: 700 clamp(10px, 3.2vw, 13px)/1.2 "Cormorant Garamond", Palatino, serif;
+        color: #e8dcc4;
+        text-align: center;
+        text-shadow: 0 1px 2px #000;
+        overflow: hidden;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 3;
+        line-clamp: 3;
+      }
+      #world-map {
+        display: none;
+        position: absolute;
+        inset: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+        z-index: 22;
+        pointer-events: auto;
+        flex-direction: column;
+        background: rgba(18, 12, 8, 0.94);
+        border: 1px solid rgba(196, 165, 116, 0.55);
+        border-radius: 8px;
+        overflow: hidden;
+      }
+      #world-map.open { display: flex; }
+      #world-map-bar {
+        display: flex; align-items: center; gap: 8px;
+        padding: 8px 10px;
+        color: #e8dcc4;
+        font: 600 14px/1 "Cinzel", Palatino, serif;
+      }
+      #world-map-bar span { flex: 1; }
+      #world-map-bar button {
+        min-width: 44px; min-height: 44px;
+        border-radius: 4px;
+        border: 1px solid rgba(196, 165, 116, 0.55);
+        background: rgba(42, 28, 16, 0.9);
+        color: #e8dcc4;
+        font: 700 18px/1 Cinzel, Palatino, serif;
+        cursor: pointer;
+      }
+      #world-map-view {
+        position: relative;
+        flex: 1;
+        overflow: hidden;
+        background: #0b1a28;
+        touch-action: none;
+      }
+      #world-map-tiles { position: absolute; inset: 0; }
+      #world-map-tiles img { position: absolute; width: 256px; height: 256px; pointer-events: none; }
+      #world-map-you {
+        position: absolute; width: 12px; height: 12px; margin: -6px 0 0 -6px;
+        background: #e8b84a; border: 2px solid #1c1610; border-radius: 50%; z-index: 3;
+      }
+      #world-map-hubs { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
+      .wm-hub {
+        position: absolute; width: 7px; height: 7px; margin: -3px 0 0 -3px; border: 1px solid #1c1610;
+      }
+      .wm-hub.airport { background: #7ec8ff; border-radius: 1px; }
+      .wm-hub.port { background: #3aad78; border-radius: 50%; }
+      #world-map-hint {
+        padding: 6px 10px;
+        font: 500 11px/1.3 "Cormorant Garamond", Palatino, serif;
+        color: #cabb9d;
+      }
+      #geo-map-clip {
+        position: relative;
+        width: 100%;
+        aspect-ratio: 1;
+        overflow: hidden;
+        border-radius: 8px;
+        border: 1px solid rgba(196, 165, 116, 0.7);
+        background: #1a3040;
+        box-shadow: inset 0 0 0 1px rgba(0,0,0,.4);
+      }
+      #geo-map-rot {
+        position: absolute;
+        left: 50%; top: 50%;
+        width: 170%; height: 170%;
+        transform: translate(-50%, -50%);
+        transform-origin: 50% 50%;
+      }
+      #geo-map-tiles {
+        position: absolute; inset: 0;
+      }
+      #geo-map-tiles img {
+        position: absolute;
+        width: 33.333%; height: 33.333%;
+        image-rendering: pixelated;
+        pointer-events: none;
+      }
+      #geo-you {
+        position: absolute; left: 50%; top: 50%;
+        width: 8px; height: 8px;
+        margin: -4px 0 0 -4px;
+        background: #e8b84a;
+        border: 1px solid #1c1610;
+        border-radius: 50%;
+        z-index: 2;
+      }
+      #geo-coords {
+        margin-top: 4px;
+        font: 600 13px/1.25 "Cormorant Garamond", Palatino, serif;
+        color: #e8dcc4;
+        text-align: center;
+        text-shadow: 0 1px 2px #000;
+      }
+      @media (max-width: 520px) {
+        #help { display: none; }
       }
       #toast {
         position: absolute; left: 50%; bottom: clamp(130px, 28vw, 160px);
@@ -591,6 +763,14 @@
     <div id="app">
       <div id="hud">
         <button type="button" id="view-btn" aria-pressed="false" aria-label="Primera persona">1ª</button>
+        <button type="button" id="torch-btn" aria-pressed="false" aria-label="Linterna">🔦</button>
+        <div id="compass" aria-label="Brújula">
+          <div id="compass-ring"></div>
+          <div id="compass-rose">
+            <span class="n">N</span><span class="e">E</span><span class="s">S</span><span class="w">O</span>
+          </div>
+          <div id="compass-needle"></div>
+        </div>
         <div id="fps-cross"></div>
         <div id="combat-hud" aria-label="Vida y energía">
           <div class="orb orb-hp">
@@ -611,6 +791,14 @@
             <div class="orb-caption">Energía</div>
           </div>
         </div>
+        <div id="geo-map" aria-label="Mapa">
+          <div id="geo-place"></div>
+          <div id="geo-map-clip">
+            <div id="geo-map-rot"><div id="geo-map-tiles"></div></div>
+            <div id="geo-you"></div>
+          </div>
+          <div id="geo-coords"></div>
+        </div>
         <div id="help" class="panel">
           <div><b>Mouse</b> mirar (parado)</div>
           <div><b>WASD</b> mover</div>
@@ -624,8 +812,24 @@
           <div><b>C</b> personaje / stats</div>
           <div><b>Shift+click</b> tirar ítem</div>
           <div><b>E</b> recoger loot</div>
+          <div><b>L</b> o 🔦 linterna</div>
+          <div><b>M</b> o click en mapa · planisferio</div>
           <div><b>V</b> o <b>1ª</b> primera persona</div>
           <div><a href="/preview.html" style="color:#c4a574">Preview personaje</a></div>
+        </div>
+        <div id="world-map">
+          <div id="world-map-bar">
+            <span>Planisferio</span>
+            <button type="button" id="world-map-minus" aria-label="Alejar">−</button>
+            <button type="button" id="world-map-plus" aria-label="Acercar">+</button>
+            <button type="button" id="world-map-close" aria-label="Cerrar">×</button>
+          </div>
+          <div id="world-map-view">
+            <div id="world-map-tiles"></div>
+            <div id="world-map-hubs"></div>
+            <div id="world-map-you"></div>
+          </div>
+          <div id="world-map-hint">Rueda o pellizco para zoom · arrastrar para mover · © OSM</div>
         </div>
         <div id="inv" class="panel"></div>
         <div id="char" class="panel"></div>

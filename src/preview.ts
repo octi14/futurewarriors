@@ -2,10 +2,16 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import {
   attachEquippedVisuals,
+  dumpWeaponGrips,
   emptyEquipMeshes,
+  getWeaponGrip,
   mountEquipMeshes,
+  setWeaponGrip,
+  weaponGripId,
   type EquipMeshes,
+  type WeaponGripTune,
 } from "./render/equipAttach";
+import { mountAnimEditor } from "./animEditor";
 import { createHero } from "./render/loadHero";
 import {
   createArmorItem,
@@ -13,7 +19,9 @@ import {
   createBeltItem,
   createBootsItem,
   createBowItem,
+  createClubItem,
   createCrossbowItem,
+  CLUB_NOUN,
   createGlovesItem,
   createHelmetItem,
   createPantsItem,
@@ -21,10 +29,20 @@ import {
   createSmallAxeItem,
   createThrowItem,
 } from "./shared/gear";
+import { preloadFixedWeapons, setWeaponJet, tickHangChains } from "./render/itemMesh";
 import { SLASH_DURATION } from "./sim/world";
 import { createDaggerItem, createSwordItem, randomSwordSeed } from "./shared/swords";
 import { setBootDetailTune } from "./render/skinnedGear";
-import type { AxeParams, BootsParams, CombatAnimKind, Equipment, ItemInstance, SwordParams } from "./shared/types";
+import type {
+  AxeParams,
+  BootsParams,
+  ClubParams,
+  CombatAnimKind,
+  Equipment,
+  ItemInstance,
+  SwordParams,
+  ThrowParams,
+} from "./shared/types";
 
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
@@ -107,6 +125,16 @@ document.getElementById("btn-slash")!.addEventListener("click", () => {
   slashMax = SLASH_DURATION;
   slashT = slashMax;
 });
+document.getElementById("btn-punch")!.addEventListener("click", () => {
+  combatAnim = "punch";
+  twoHandStance = false;
+  if (equipment.weapon) {
+    equipment.weapon = null;
+    rebuild();
+  }
+  slashMax = SLASH_DURATION * 0.9;
+  slashT = slashMax;
+});
 document.getElementById("btn-twohand")!.addEventListener("click", () => {
   twoHandStance = true;
   equipment.weapon = asTwoHand(createSwordItem(randomSwordSeed())!);
@@ -127,6 +155,7 @@ window.addEventListener("resize", () => {
   renderer.setSize(window.innerWidth, window.innerHeight);
 });
 
+await preloadFixedWeapons();
 let hero: Awaited<ReturnType<typeof createHero>>;
 try {
   hero = await createHero();
@@ -135,7 +164,22 @@ try {
   throw e;
 }
 scene.add(hero.root);
-// Debug: órbita desde DevTools / agent
+
+const animEd = mountAnimEditor({
+  onMode(mode) {
+    combatAnim = mode;
+    twoHandStance = mode === "twohand";
+    if (mode === "punch" && equipment.weapon) {
+      equipment.weapon = null;
+      rebuild();
+    }
+  },
+});
+document.getElementById("btn-anim-ed")!.addEventListener("click", () => animEd.setOpen(true));
+animEd.seedFrom((clip, u) => hero.sampleClipPose(clip, u, clip === "twohand"));
+function syncAnimArmed(): void {
+  animEd.setArmed(!!equipment.weapon, twoHandStance || (equipment.weapon?.gridW ?? 1) >= 2);
+}
 
 const equipment: Pick<
   Equipment,
@@ -160,6 +204,94 @@ function rebuild(): void {
     .filter(Boolean)
     .map((i) => (i as ItemInstance).name);
   status.textContent = parts.length ? parts.join(" · ") : "Sin equipo — offsets en equipAttach.ts";
+  syncGripSliders();
+  syncAnimArmed();
+}
+
+const gripEls = {
+  id: document.getElementById("grip-id"),
+  x: document.getElementById("grip-x") as HTMLInputElement | null,
+  y: document.getElementById("grip-y") as HTMLInputElement | null,
+  z: document.getElementById("grip-z") as HTMLInputElement | null,
+  rx: document.getElementById("grip-rx") as HTMLInputElement | null,
+  ry: document.getElementById("grip-ry") as HTMLInputElement | null,
+  rz: document.getElementById("grip-rz") as HTMLInputElement | null,
+  s: document.getElementById("grip-s") as HTMLInputElement | null,
+  read: document.getElementById("grip-readout"),
+};
+let gripSyncing = false;
+
+function currentGripId(): string | null {
+  const w = equipment.weapon;
+  if (!w) return null;
+  return weaponGripId(w);
+}
+
+function applyGripFromUi(): void {
+  const id = currentGripId();
+  if (!id || gripSyncing) return;
+  const t: WeaponGripTune = {
+    x: parseFloat(gripEls.x?.value ?? "0"),
+    y: parseFloat(gripEls.y?.value ?? "0"),
+    z: parseFloat(gripEls.z?.value ?? "0"),
+    rx: parseFloat(gripEls.rx?.value ?? "0"),
+    ry: parseFloat(gripEls.ry?.value ?? "0"),
+    rz: parseFloat(gripEls.rz?.value ?? "0"),
+    s: parseFloat(gripEls.s?.value ?? "1"),
+  };
+  setWeaponGrip(id, t);
+  const m = equipMeshes.weapon;
+  m.position.set(t.x, t.y, t.z);
+  m.rotation.set(t.rx, t.ry, t.rz);
+  m.scale.setScalar(t.s);
+  if (gripEls.read) {
+    gripEls.read.textContent = `${id}  x ${t.x.toFixed(3)} y ${t.y.toFixed(3)} z ${t.z.toFixed(3)}  r ${t.rx.toFixed(3)} ${t.ry.toFixed(3)} ${t.rz.toFixed(3)}  s ${t.s.toFixed(2)}`;
+  }
+  try {
+    const all = JSON.parse(localStorage.getItem("fw.preview.weaponGrips") || "{}") as Record<
+      string,
+      WeaponGripTune
+    >;
+    all[id] = t;
+    localStorage.setItem("fw.preview.weaponGrips", JSON.stringify(all));
+  } catch {
+    /* ignore */
+  }
+}
+
+function syncGripSliders(): void {
+  const id = currentGripId();
+  if (gripEls.id) gripEls.id.textContent = id ?? "equipá un arma";
+  if (!id) return;
+  const t = getWeaponGrip(id);
+  gripSyncing = true;
+  if (gripEls.x) gripEls.x.value = String(t.x);
+  if (gripEls.y) gripEls.y.value = String(t.y);
+  if (gripEls.z) gripEls.z.value = String(t.z);
+  if (gripEls.rx) gripEls.rx.value = String(t.rx);
+  if (gripEls.ry) gripEls.ry.value = String(t.ry);
+  if (gripEls.rz) gripEls.rz.value = String(t.rz);
+  if (gripEls.s) gripEls.s.value = String(t.s);
+  gripSyncing = false;
+  if (gripEls.read) {
+    gripEls.read.textContent = `${id}  x ${t.x.toFixed(3)} y ${t.y.toFixed(3)} z ${t.z.toFixed(3)}  r ${t.rx.toFixed(3)} ${t.ry.toFixed(3)} ${t.rz.toFixed(3)}  s ${t.s.toFixed(2)}`;
+  }
+}
+
+try {
+  const raw = localStorage.getItem("fw.preview.weaponGrips");
+  if (raw) {
+    const all = JSON.parse(raw) as Record<string, WeaponGripTune>;
+    for (const [k, t] of Object.entries(all)) {
+      if (t && typeof t.x === "number") setWeaponGrip(k, t);
+    }
+  }
+} catch {
+  /* ignore */
+}
+
+for (const el of [gripEls.x, gripEls.y, gripEls.z, gripEls.rx, gripEls.ry, gripEls.rz, gripEls.s]) {
+  el?.addEventListener("input", applyGripFromUi);
 }
 
 rebuild();
@@ -277,6 +409,7 @@ document.getElementById("boot-style-btns")?.addEventListener("click", (ev) => {
       rebuild: typeof rebuild;
       setTestBoots: typeof setTestBoots;
       setBootDetailTune: typeof setBootDetailTune;
+      dumpWeaponGrips: typeof dumpWeaponGrips;
       renderer: THREE.WebGLRenderer;
       scene: THREE.Scene;
     };
@@ -293,18 +426,135 @@ document.getElementById("boot-style-btns")?.addEventListener("click", (ev) => {
   rebuild,
   setTestBoots,
   setBootDetailTune,
+  dumpWeaponGrips,
 };
 
-function makeItem(kind: string): ItemInstance {
+function fillWeaponCatalog(): void {
+  const host = document.getElementById("weapon-catalog");
+  if (!host) return;
+  type Row = { lbl: string; kind: string; sub?: string; ok?: boolean };
+  const okOrder: Row[] = [
+    { lbl: "Palo con clavos", kind: "club", sub: "nailbat", ok: true },
+    { lbl: "Pata de jamón", kind: "club", sub: "ham", ok: true },
+    { lbl: "Guitarra", kind: "club", sub: "guitar", ok: true },
+    { lbl: "Matamoscas", kind: "club", sub: "flyswatter", ok: true },
+    { lbl: "Bate de cricket", kind: "club", sub: "cricket", ok: true },
+    { lbl: "Rastrillo", kind: "club", sub: "rake", ok: true },
+    { lbl: "Pala", kind: "club", sub: "shovel", ok: true },
+    { lbl: "Martillo", kind: "club", sub: "hammer", ok: true },
+    { lbl: "Raqueta de tenis", kind: "club", sub: "racket", ok: true },
+    { lbl: "Tabla de skate", kind: "club", sub: "skateboard", ok: true },
+    { lbl: "Cadena", kind: "club", sub: "chain", ok: true },
+    { lbl: "Matafuegos", kind: "club", sub: "extinguisher", ok: true },
+    { lbl: "Botella de vidrio", kind: "club", sub: "bottle", ok: true },
+    { lbl: "Paraguas", kind: "club", sub: "umbrella", ok: true },
+    { lbl: "Tijeras", kind: "club", sub: "scissors", ok: true },
+    { lbl: "Tijeras de podar", kind: "club", sub: "pruningShears", ok: true },
+    { lbl: "Sartén", kind: "club", sub: "pan", ok: true },
+    { lbl: "Bate", kind: "club", sub: "bat", ok: true },
+    { lbl: "Gomera", kind: "throw", sub: "slingshot", ok: true }, 
+    { lbl: "Soplete", kind: "club", sub: "torch", ok: true },
+    { lbl: "Insecticida", kind: "club", sub: "insecticide", ok: true },
+    { lbl: "Palo de amasar", kind: "club", sub: "rollingPin", ok: true },
+    { lbl: "Palanca", kind: "club", sub: "crowbar", ok: true },
+    { lbl: "Aerosol", kind: "club", sub: "aerosol", ok: true },
+    { lbl: "Llave", kind: "club", sub: "wrench", ok: true },
+    { lbl: "Nunchaku", kind: "club", sub: "nunchaku", ok: true },
+    { lbl: "Cuchilla de cocina", kind: "club", sub: "cleaver", ok: true },
+    { lbl: "Palo", kind: "club", sub: "stick", ok: true },
+    { lbl: "Hueso", kind: "club", sub: "bone", ok: true },
+    { lbl: "Boleadora", kind: "throw", sub: "boleadora", ok: true },
+    { lbl: "Gas", kind: "throw", sub: "tearGas", ok: true },
+    { lbl: "Frisbee", kind: "throw", sub: "frisbee", ok: true },
+    { lbl: "Machete", kind: "club", sub: "machete", ok: true },
+    { lbl: "Cable", kind: "club", sub: "cable", ok: true },
+    { lbl: "Palo de golf", kind: "club", sub: "golf", ok: true },
+    { lbl: "Látigo", kind: "club", sub: "whip", ok: true },
+    { lbl: "Machimbre", kind: "club", sub: "plank", ok: true },
+    { lbl: "Pico", kind: "club", sub: "pickaxe", ok: true },
+    { lbl: "Caño", kind: "club", sub: "pipe", ok: true },
+    { lbl: "Barreta", kind: "club", sub: "barreta", ok: true },
+    { lbl: "Tubo de oxígeno", kind: "club", sub: "o2tank", ok: true },
+    { lbl: "Botella de plástico", kind: "club", sub: "plasticBottle", ok: true },
+    { lbl: "Molotov", kind: "throw", sub: "molotov", ok: true },
+  ];
+  const okKey = new Set(okOrder.map((r) => `${r.kind}:${r.sub ?? ""}`));
+  const rest: Row[] = [
+    { lbl: "Daga", kind: "dagger" },
+    { lbl: "Espada", kind: "sword", sub: "straight" },
+    { lbl: "Cimitarra", kind: "sword", sub: "curved" },
+    { lbl: "Florete", kind: "sword", sub: "foil" },
+    { lbl: "Mandoble", kind: "sword", sub: "wide" },
+    { lbl: "Katana", kind: "sword", sub: "katana" },
+    { lbl: "Sable", kind: "sword", sub: "saber" },
+    { lbl: "H. barba", kind: "axe", sub: "bearded" },
+    { lbl: "H. ancha", kind: "axe", sub: "broad" },
+    { lbl: "H. doble", kind: "axe", sub: "double" },
+    { lbl: "H. chica", kind: "smallAxe" },
+    { lbl: "Arco", kind: "bow" },
+    { lbl: "Ballesta", kind: "crossbow" },
+  ];
+  const throws: [ThrowParams["subtype"], string][] = [
+    ["throwingDagger", "Kunai"],
+    ["throwingAxe", "H. arrojadiza"],
+    ["boleadora", "Boleadora"],
+    ["shuriken", "Shuriken"],
+    ["javelin", "Jabalina"],
+    ["molotov", "Molotov"],
+    ["tearGas", "Gas"],
+    ["bazooka", "Bazuca"],
+    ["frisbee", "Frisbee"],
+  ];
+  for (const [sub, lbl] of throws) {
+    if (okKey.has(`throw:${sub}`)) continue;
+    rest.push({ lbl, kind: "throw", sub });
+  }
+  for (const sub of Object.keys(CLUB_NOUN) as ClubParams["subtype"][]) {
+    if (okKey.has(`club:${sub}`)) continue;
+    rest.push({ lbl: CLUB_NOUN[sub], kind: "club", sub });
+  }
+  const add = (r: Row) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.dataset.kind = r.kind;
+    if (r.sub) b.dataset.sub = r.sub;
+    b.textContent = r.lbl;
+    if (r.ok) b.classList.add("ok");
+    host.append(b);
+  };
+  for (const r of okOrder) add(r);
+  for (const r of rest) add(r);
+}
+
+fillWeaponCatalog();
+
+function makeItem(kind: string, sub?: string): ItemInstance {
   const seed = randomSwordSeed();
   switch (kind) {
-    case "sword":
-      return createSwordItem(seed)!;
+    case "sword": {
+      const it = createSwordItem(seed)!;
+      if (sub) {
+        const p = it.params as SwordParams;
+        p.bladeType = sub as SwordParams["bladeType"];
+        if (sub === "wide") {
+          p.bladeLength = Math.max(1.12, p.bladeLength);
+          it.gridW = 2;
+        }
+      }
+      return it;
+    }
+    case "club":
+      return createClubItem(seed, undefined, sub as ClubParams["subtype"])!;
+    case "throw":
+      return createThrowItem(seed, undefined, sub as ThrowParams["subtype"])!;
     case "dagger":
     case "daggerOff":
       return createDaggerItem(seed)!;
-    case "axe":
-      return createAxeItem(seed, false, false)!;
+    case "axe": {
+      const it = createAxeItem(seed, false, false)!;
+      if (sub) (it.params as AxeParams).headStyle = sub as AxeParams["headStyle"];
+      return it;
+    }
     case "axe2h":
       return createAxeItem(seed, false, true)!;
     case "smallAxe":
@@ -313,8 +563,6 @@ function makeItem(kind: string): ItemInstance {
       return createBowItem(seed)!;
     case "crossbow":
       return createCrossbowItem(seed)!;
-    case "throw":
-      return createThrowItem(seed)!;
     case "shield":
       return createShieldItem(seed)!;
     case "helmet":
@@ -335,7 +583,9 @@ function makeItem(kind: string): ItemInstance {
 }
 
 document.getElementById("ui")!.addEventListener("click", (e) => {
-  const btn = (e.target as HTMLElement).closest("button") as HTMLButtonElement | null;
+  const t = e.target as HTMLElement;
+  if (t.tagName === "INPUT" || t.closest("input")) return;
+  const btn = t.closest("button") as HTMLButtonElement | null;
   if (!btn || btn.id.startsWith("btn-")) return;
   const clear = btn.dataset.clear as keyof typeof equipment | undefined;
   if (clear) {
@@ -345,27 +595,17 @@ document.getElementById("ui")!.addEventListener("click", (e) => {
   }
   const kind = btn.dataset.kind;
   if (!kind) return;
-  const weapons = ["sword", "dagger", "axe", "smallAxe", "bow", "crossbow", "throw", "sword2h", "axe2h"];
+  const sub = btn.dataset.sub;
+  const weapons = ["sword", "dagger", "axe", "smallAxe", "bow", "crossbow", "throw", "club"];
   if (!weapons.includes(kind)) twoHandStance = false;
-  if (kind === "sword2h" || kind === "axe2h") {
-    twoHandStance = true;
-    equipment.offhand = null;
-    equipment.weapon = asTwoHand(makeItem(kind === "sword2h" ? "sword" : "axe"));
-    rebuild();
-    return;
-  }
-  const item = makeItem(kind);
+  else twoHandStance = kind === "bow" || kind === "crossbow" || (kind === "sword" && sub === "wide");
+  if (twoHandStance) equipment.offhand = null;
+  const item = makeItem(kind, sub);
   if (kind === "daggerOff" || item.equipSlot === "offhand") equipment.offhand = item;
   else {
     const slot = item.equipSlot as keyof typeof equipment;
     if (slot in equipment) equipment[slot] = item;
   }
-  rebuild();
-});
-
-document.getElementById("btn-clear-all")!.addEventListener("click", (e) => {
-  e.stopPropagation();
-  for (const k of Object.keys(equipment) as (keyof typeof equipment)[]) equipment[k] = null;
   rebuild();
 });
 
@@ -385,16 +625,25 @@ let last = performance.now();
 function frame(now: number): void {
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
-  const swinging = slashT > 0;
-  if (swinging) {
-    slashT = Math.max(0, slashT - dt);
-    const u = 1 - slashT / Math.max(0.05, slashMax);
-    hero.applyCombat(u, combatAnim, false, 0);
-  } else if (walkOn) {
-    walkPhase += ((WALK_SPEED * dt) / STRIDE) * Math.PI;
+  const ed = animEd.tick(dt);
+  const swinging = !ed && slashT > 0;
+  if (ed) {
+    slashT = 0;
+    hero.tickEditor(ed.clip, ed.u, ed.overlay, dt, ed.playing, twoHandStance || ed.clip === "twohand");
+  } else {
+    hero.setPoseOverlay(null);
+    if (swinging) {
+      slashT = Math.max(0, slashT - dt);
+      const u = 1 - slashT / Math.max(0.05, slashMax);
+      hero.applyCombat(u, combatAnim, false, 0);
+    } else if (walkOn) {
+      walkPhase += ((WALK_SPEED * dt) / STRIDE) * Math.PI;
+    }
+    const stance = twoHandStance ? "twohand" : "idle";
+    hero.update(dt, walkPhase, walkOn && !swinging, swinging, false, stance);
   }
-  const stance = twoHandStance ? "twohand" : "idle";
-  hero.update(dt, walkPhase, walkOn && !swinging, swinging, false, stance);
+  setWeaponJet(hero.handGrip, swinging, now * 0.001);
+  tickHangChains(hero.root, dt);
   controls.update();
   renderer.render(scene, camera);
   requestAnimationFrame(frame);

@@ -74,7 +74,6 @@ export const STRIDE_LENGTH = 0.62;
 
 export const EQUIP_SLOT_LABELS: Record<EquipSlotId, string> = {
   helmet: "Casco",
-  amulet: "Amuleto",
   armor: "Armadura",
   weapon: "Arma",
   offhand: "Escudo/Arma",
@@ -82,14 +81,11 @@ export const EQUIP_SLOT_LABELS: Record<EquipSlotId, string> = {
   belt: "Cinturón",
   pants: "Pantalones",
   boots: "Botas",
-  ring1: "Anillo",
-  ring2: "Anillo",
 };
 
 export function emptyEquipment(): Equipment {
   return {
     helmet: null,
-    amulet: null,
     armor: null,
     weapon: null,
     offhand: null,
@@ -97,8 +93,6 @@ export function emptyEquipment(): Equipment {
     belt: null,
     pants: null,
     boots: null,
-    ring1: null,
-    ring2: null,
   };
 }
 
@@ -112,6 +106,8 @@ export type WorldState = {
   inventoryOpen: boolean;
   /** Panel de personaje / compra de stats (tecla C) */
   characterOpen: boolean;
+  mapOpen: boolean;
+  flashlightOn: boolean;
   loot: LootDrop[];
   coinDrops: CoinDrop[];
   projectiles: Projectile[];
@@ -159,11 +155,7 @@ function dist(a: Vec2, b: Vec2): number {
   return Math.hypot(dx, dy);
 }
 
-function clampToMap(pos: Vec2, mapSize: number): void {
-  const half = mapSize * 0.5;
-  pos.x = Math.max(-half, Math.min(half, pos.x));
-  pos.y = Math.max(-half, Math.min(half, pos.y));
-}
+function clampToMap(_pos: Vec2, _mapSize: number): void {}
 
 let idSeq = 1;
 function nextId(prefix: string): string {
@@ -278,6 +270,8 @@ export function createWorld(config: WorldConfig = { mapSize: 180, aiCount: 8, bu
     bag,
     inventoryOpen: false,
     characterOpen: false,
+    mapOpen: false,
+    flashlightOn: false,
     loot: [],
     coinDrops: [],
     projectiles: [],
@@ -485,12 +479,30 @@ export function setToast(world: WorldState, msg: string): void {
 
 export function toggleInventory(world: WorldState): void {
   world.inventoryOpen = !world.inventoryOpen;
-  if (world.inventoryOpen) world.characterOpen = false;
+  if (world.inventoryOpen) {
+    world.characterOpen = false;
+    world.mapOpen = false;
+  }
 }
 
 export function toggleCharacter(world: WorldState): void {
   world.characterOpen = !world.characterOpen;
-  if (world.characterOpen) world.inventoryOpen = false;
+  if (world.characterOpen) {
+    world.inventoryOpen = false;
+    world.mapOpen = false;
+  }
+}
+
+export function toggleFlashlight(world: WorldState): void {
+  world.flashlightOn = !world.flashlightOn;
+}
+
+export function toggleWorldMap(world: WorldState): void {
+  world.mapOpen = !world.mapOpen;
+  if (world.mapOpen) {
+    world.inventoryOpen = false;
+    world.characterOpen = false;
+  }
 }
 
 function tryAddItem(world: WorldState, item: ItemInstance): boolean {
@@ -548,8 +560,7 @@ export function equipFromBag(world: WorldState, itemId: string): void {
     return;
   }
 
-  const slot =
-    item.kind === "ring" && world.equipment.ring1 && !world.equipment.ring2 ? "ring2" : item.equipSlot;
+  const slot = item.equipSlot;
   const previous = world.equipment[slot];
   if (previous && !tryAddItem(world, previous)) {
     abort("Sin espacio para el ítem desequipado");
@@ -638,7 +649,8 @@ export function isTwoHanded(weapon: ItemInstance | null): boolean {
   }
   if (weapon.kind === "club") {
     const p = weapon.params as ClubParams;
-    return p.subtype !== "nunchaku" && p.length >= 0.95;
+    if (p.subtype === "nunchaku" || p.subtype === "whip" || p.subtype === "cable" || p.subtype === "pruningShears" || p.subtype === "chain") return false;
+    return p.length >= 0.95;
   }
   if (weapon.kind === "sword") {
     const p = weapon.params as SwordParams;
@@ -653,7 +665,7 @@ export function hasShield(world: WorldState): boolean {
 }
 
 function pickCombatAnim(world: WorldState, weapon: ItemInstance | null): CombatAnimKind {
-  if (!weapon) return "slash"; // puños / garras
+  if (!weapon) return "punch";
   if (weapon.kind === "bow") return "bow";
   if (weapon.kind === "crossbow") return "crossbow";
   if (weapon.kind === "throw") return "throw";
@@ -663,7 +675,7 @@ function pickCombatAnim(world: WorldState, weapon: ItemInstance | null): CombatA
 }
 
 export function setBlocking(world: WorldState, on: boolean): void {
-  if (!world.player.alive || world.inventoryOpen || world.characterOpen) {
+  if (!world.player.alive || world.inventoryOpen || world.characterOpen || world.mapOpen) {
     world.blocking = false;
     return;
   }
@@ -686,9 +698,10 @@ function chargeKindForWeapon(weapon: ItemInstance | null): ChargeKind {
   }
   if (weapon.kind === "club") {
     const p = weapon.params as ClubParams;
-    if (p.subtype === "nunchaku") return "arc";
-    if (p.subtype === "scissors") return "thrust";
-    if (p.subtype === "pan" || p.subtype === "crowbar" || p.subtype === "pipe" || p.subtype === "hammer" || p.subtype === "morningstar" || p.subtype === "bone" || p.subtype === "cricket" || p.subtype === "anchor") return "slam";
+    if (p.subtype === "umbrella") return "open";
+    if (p.subtype === "nunchaku" || p.subtype === "whip" || p.subtype === "cable") return "arc";
+    if (p.subtype === "scissors" || p.subtype === "aerosol" || p.subtype === "torch") return "thrust";
+    if (p.subtype === "pan" || p.subtype === "crowbar" || p.subtype === "pipe" || p.subtype === "hammer" || p.subtype === "morningstar" || p.subtype === "bone" || p.subtype === "cricket" || p.subtype === "anchor" || p.subtype === "guitar" || p.subtype === "ham" || p.subtype === "plank" || p.subtype === "pruningShears") return "slam";
     return "thrust";
   }
   if (weapon.kind === "sword") {
@@ -723,9 +736,25 @@ function spawnPlayerProjectile(world: WorldState, weapon: ItemInstance, charged:
 
   if (weapon.kind === "throw") {
     const sub = (weapon.params as ThrowParams).subtype;
-    speed = sub === "javelin" ? 16 : sub === "shuriken" ? 18 : sub === "throwingDagger" ? 17 : 14;
-    spinRate = sub === "shuriken" || sub === "throwingAxe" ? 18 : sub === "throwingDagger" ? 10 : 2;
-    radius = sub === "javelin" ? 0.55 : 0.4;
+    speed = sub === "javelin" ? 16 : sub === "shuriken" ? 18 : sub === "throwingDagger" ? 17 : sub === "slingshot" ? 21 : 14;
+    spinRate =
+      sub === "shuriken" || sub === "throwingAxe"
+        ? 18
+        : sub === "frisbee"
+          ? 14
+          : sub === "throwingDagger"
+            ? 10
+            : sub === "slingshot"
+              ? 22
+              : sub === "boleadora"
+                ? 0.35
+                : 2;
+    radius = sub === "javelin" ? 0.55 : sub === "frisbee" ? 0.5 : sub === "slingshot" ? 0.22 : 0.4;
+    if (sub === "frisbee") speed = 12;
+    if (sub === "slingshot") {
+      visual = "pebble";
+      sourceItem = null;
+    }
   } else if (weapon.kind === "bow") {
     speed = charged ? 22 : 18;
     visual = "arrow";
@@ -758,6 +787,8 @@ function spawnPlayerProjectile(world: WorldState, weapon: ItemInstance, charged:
     stun: AI_STUN_ON_HIT * (charged ? 1.3 : 1),
     visual,
     sourceItem,
+    boomerang: weapon.kind === "throw" && (weapon.params as ThrowParams).subtype === "frisbee",
+    maxLife: life,
   });
 }
 
@@ -767,6 +798,14 @@ function updateProjectiles(world: WorldState, dt: number): void {
   for (const p of world.projectiles) {
     p.life -= dt;
     if (p.life <= 0) continue;
+    if (p.boomerang && p.maxLife && p.life < p.maxLife * 0.48) {
+      const dx = world.player.pos.x - p.pos.x;
+      const dy = world.player.pos.y - p.pos.y;
+      const len = Math.hypot(dx, dy) || 1;
+      p.dirX = dx / len;
+      p.dirY = dy / len;
+      if (len < 0.7) continue;
+    }
     p.pos.x += p.dirX * p.speed * dt;
     p.pos.y += p.dirY * p.speed * dt;
     p.spin += p.spinRate * dt;
@@ -788,7 +827,11 @@ function updateProjectiles(world: WorldState, dt: number): void {
       hit = true;
       break;
     }
-    if (!hit) next.push(p);
+    if (hit && p.boomerang) {
+      p.damage = 0;
+      p.life = Math.min(p.life, (p.maxLife ?? 1) * 0.45);
+      next.push(p);
+    } else if (!hit) next.push(p);
   }
   world.projectiles = next;
 }
@@ -943,7 +986,7 @@ export function tryAttack(world: WorldState, opts?: { sprintHeld?: boolean }): v
     const kind = world.chargeKind;
     if (!ranged) {
       const lunge =
-        kind === "thrust" ? 1.35 : kind === "slam" ? 0.75 : kind === "arc" ? 0.9 : 0.7;
+        kind === "thrust" ? 1.35 : kind === "slam" ? 0.75 : kind === "arc" || kind === "open" ? 0.9 : 0.7;
       player.pos.x += player.lastMoveX * lunge;
       player.pos.y += player.lastMoveY * lunge;
       clampToMap(player.pos, world.config.mapSize);
@@ -963,7 +1006,7 @@ export function tryAttack(world: WorldState, opts?: { sprintHeld?: boolean }): v
         ? 1
         : world.combatAnim === "dualR"
           ? 0
-          : kind === "arc" || kind === "shot"
+          : kind === "arc" || kind === "open" || kind === "shot"
             ? 2
             : kind === "thrust"
               ? 0
@@ -985,6 +1028,13 @@ export function tryAttack(world: WorldState, opts?: { sprintHeld?: boolean }): v
           ? 0
           : world.slashVariantNext % SLASH_VARIANT_COUNT;
     world.slashVariantNext = (world.slashVariantNext + 1) % SLASH_VARIANT_COUNT;
+  }
+
+  const spraySub = weapon?.kind === "club" ? (weapon.params as ClubParams).subtype : "";
+  if (spraySub === "torch" || spraySub === "insecticide" || spraySub === "aerosol") {
+    player.attackCooldown = Math.min(player.attackCooldown, 0.1);
+    player.attackSwing = 0.18;
+    world.attackSwingMax = 0.18;
   }
 
   if (ranged && weapon) {
@@ -1015,22 +1065,24 @@ function resolveSlashHit(world: WorldState): void {
   const dual = !!offWeapon;
   const kind = world.chargeAttack ? world.chargeKind : "none";
   const reachBonus =
-    kind === "thrust"
-      ? 0.35
-      : kind === "arc"
-        ? 0.25
-        : kind === "throw"
-          ? 0.4
-          : kind === "slam"
-            ? 0.15
-            : kind === "punch"
-              ? 0.1
-              : 0;
+    kind === "open"
+      ? 0.85
+      : kind === "thrust"
+        ? 0.35
+        : kind === "arc"
+          ? 0.25
+          : kind === "throw"
+            ? 0.4
+            : kind === "slam"
+              ? 0.15
+              : kind === "punch"
+                ? 0.1
+                : 0;
   // Alcance ≈ stats.reach del arma (+ poco padding); antes +0.55 hinchaba el hitbox.
   const reach = stats.reach + 0.2 + reachBonus;
   // Cono frontal (dot vs facing). Arc especial ≈ 360°; el resto no pega atrás.
   const halfAngle =
-    kind === "arc" ? Math.PI : kind === "slam" ? 0.95 : kind === "thrust" ? 0.55 : 1.05;
+    kind === "arc" || kind === "open" ? Math.PI : kind === "slam" ? 0.95 : kind === "thrust" ? 0.55 : 1.05;
   const minDot = Math.cos(halfAngle);
   const fx = -Math.sin(player.facing);
   const fy = -Math.cos(player.facing);
@@ -1043,6 +1095,8 @@ function resolveSlashHit(world: WorldState): void {
           ? 1.6
           : kind === "arc"
             ? 1.45
+            : kind === "open"
+              ? 1.35
             : kind === "punch"
               ? 1.55
               : 1;
@@ -1087,8 +1141,10 @@ function resolveSlashHit(world: WorldState): void {
       dealDamage(world, ai, playerStrike(world, outgoingDamage(player, hit.physical + hit.elemental) * dmgMult));
       if (offWeapon)
         dealDamage(world, ai, playerStrike(world, outgoingDamage(player, offWeapon.stats.damage) * dmgMult));
+      const scissors = weapon?.kind === "club" && (weapon.params as ClubParams).subtype === "scissors";
       const woundP =
         (weapon?.stats.woundChance ?? 0) ||
+        (scissors ? 0.72 : 0) ||
         (!weapon ? getCombatWeaponStats(world).woundChance ?? 0 : 0);
       if (woundP > 0 && Math.random() < woundP) {
         ai.bleedTimer = Math.max(ai.bleedTimer, 3.5 + Math.random() * 2);
@@ -1121,6 +1177,7 @@ function resolveSlashHit(world: WorldState): void {
   if (hits === 0) {
     setToast(world, nearestD < reach + 1.5 ? "Golpe falló" : "Fuera de alcance");
   } else if (kind === "thrust") setToast(world, "Estocada!");
+  else if (kind === "open") setToast(world, "Paraguas abierto!");
   else if (kind === "arc") setToast(world, "Arco cortante!");
   else if (kind === "slam") setToast(world, "Mazazo!");
   else if (kind === "throw" || kind === "shot") setToast(world, "Tiro especial!");

@@ -1,4 +1,6 @@
 import { rarityT } from "../shared/rng";
+import { getTransportHubs } from "../shared/transport";
+import { gameToLatLon, sampleTerrain } from "../shared/worldTerrain";
 import type { CoreStatId, EquipSlotId, ItemInstance, Rarity } from "../shared/types";
 import type { WorldState } from "../sim/world";
 import { ELEMENT_LABEL_ES, aggregateCombatElements } from "../shared/elements";
@@ -25,10 +27,13 @@ export type ProjectFn = (worldX: number, worldZ: number, height: number) => {
 function itemGlowVars(item: ItemInstance): string {
   const rarity = (item.params as { rarity: Rarity }).rarity;
   const hue =
-    (item.params as { metalHue?: number; hue?: number; leatherHue?: number }).metalHue ??
-    (item.params as { hue?: number }).hue ??
-    (item.params as { leatherHue?: number }).leatherHue ??
-    0.5;
+    item.kind === "club" &&
+    ["guitar", "extinguisher", "pan", "bottle", "skateboard", "torch", "insecticide"].includes((item.params as { subtype?: string }).subtype ?? "")
+      ? 0.04
+      : ((item.params as { metalHue?: number; hue?: number; leatherHue?: number }).metalHue ??
+        (item.params as { hue?: number }).hue ??
+        (item.params as { leatherHue?: number }).leatherHue ??
+        0.5);
   const t = rarityT(rarity);
   const sat = 14 + t * 40;
   const lit = 42 + t * 18;
@@ -58,6 +63,7 @@ export function bindHud(handlers: {
   onDropBag: (itemId: string) => void;
   onDropEquip: (slot: EquipSlotId) => void;
   onBuyStat: (stat: CoreStatId) => void;
+  onToggleMap: () => void;
 }): {
   update: (world: WorldState, project: ProjectFn) => void;
 } {
@@ -71,6 +77,214 @@ export function bindHud(handlers: {
   const toastEl = document.getElementById("toast")!;
   const floatersEl = document.getElementById("floaters")!;
   const tipEl = document.getElementById("tooltip")!;
+  const compassRose = document.getElementById("compass-rose")!;
+  const geoTiles = document.getElementById("geo-map-tiles")!;
+  const geoRot = document.getElementById("geo-map-rot")!;
+  const geoCoords = document.getElementById("geo-coords")!;
+  const geoPlace = document.getElementById("geo-place")!;
+  const GEO_Z = 13;
+  let lastTileKey = "";
+  let lastPlaceKey = "";
+  let placeBusy = false;
+  const placeCache = new Map<string, string>();
+  const fmtPlace = (a: {
+    city?: string;
+    town?: string;
+    village?: string;
+    municipality?: string;
+    hamlet?: string;
+    county?: string;
+    state?: string;
+    region?: string;
+    state_district?: string;
+    country?: string;
+  }) => {
+    const city = a.city || a.town || a.village || a.municipality || a.hamlet || a.county || "";
+    const country = a.country || "";
+    return [city, country].filter(Boolean).join("\n");
+  };
+  const syncPlace = (lat: number, lon: number) => {
+    const key = `${lat.toFixed(2)},${lon.toFixed(2)}`;
+    const hit = placeCache.get(key);
+    if (hit != null) {
+      geoPlace.textContent = hit;
+      return;
+    }
+    if (placeBusy || key === lastPlaceKey) return;
+    lastPlaceKey = key;
+    placeBusy = true;
+    void fetch(
+      `https://nominatim.openstreetmap.org/reverse?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}&format=json&zoom=12&addressdetails=1&accept-language=en`,
+      { headers: { Accept: "application/json", "Accept-Language": "en" } },
+    )
+      .then((r) => (r.ok ? r.json() : Promise.reject()))
+      .then((j: { address?: Parameters<typeof fmtPlace>[0] }) => {
+        const t = j.address ? fmtPlace(j.address) : "";
+        placeCache.set(key, t);
+        geoPlace.textContent = t;
+      })
+      .catch(() => {
+        lastPlaceKey = "";
+      })
+      .finally(() => {
+        placeBusy = false;
+      });
+  };
+  const worldMapEl = document.getElementById("world-map")!;
+  const worldMapView = document.getElementById("world-map-view")!;
+  const worldMapTiles = document.getElementById("world-map-tiles")!;
+  const worldMapYou = document.getElementById("world-map-you")!;
+  const worldMapHubs = document.getElementById("world-map-hubs")!;
+  let wmZ = 4;
+  let wmLat = 0;
+  let wmLon = 0;
+  let wmTileKey = "";
+  let wmDrag: { x: number; y: number; lat: number; lon: number } | null = null;
+  const nTiles = (z: number) => 2 ** z;
+  const mercX = (lon: number, z: number) => ((lon + 180) / 360) * nTiles(z) * 256;
+  const mercY = (lat: number, z: number) => {
+    const s = Math.sin((lat * Math.PI) / 180);
+    return (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * nTiles(z) * 256;
+  };
+  const wrapLon = (lon: number) => ((((lon + 180) % 360) + 360) % 360) - 180;
+  const unmerc = (x: number, y: number, z: number) => {
+    const n = nTiles(z) * 256;
+    const lon = (x / n) * 360 - 180;
+    const lat = (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / n))) * 180) / Math.PI;
+    return { lat: Math.max(-85, Math.min(85, lat)), lon: wrapLon(lon) };
+  };
+  const paintWorldMap = (playerLat: number, playerLon: number) => {
+    const w = worldMapView.clientWidth || 1;
+    const h = worldMapView.clientHeight || 1;
+    const z = Math.max(2, Math.min(18, Math.round(wmZ)));
+    const cx = mercX(wmLon, z);
+    const cy = mercY(wmLat, z);
+    const x0 = cx - w / 2;
+    const y0 = cy - h / 2;
+    const tx0 = Math.floor(x0 / 256) - 1;
+    const ty0 = Math.floor(y0 / 256) - 1;
+    const tx1 = Math.floor((x0 + w) / 256) + 1;
+    const ty1 = Math.floor((y0 + h) / 256) + 1;
+    const key = `${z}:${tx0}:${ty0}:${tx1}:${ty1}:${Math.round(x0)}:${Math.round(y0)}`;
+    if (key !== wmTileKey) {
+      wmTileKey = key;
+      const n = nTiles(z);
+      let html = "";
+      for (let ty = ty0; ty <= ty1; ty++) {
+        if (ty < 0 || ty >= n) continue;
+        for (let tx = tx0; tx <= tx1; tx++) {
+          const wx = ((tx % n) + n) % n;
+          html += `<img alt="" src="https://tile.openstreetmap.org/${z}/${wx}/${ty}.png" style="left:${tx * 256 - x0}px;top:${ty * 256 - y0}px">`;
+        }
+      }
+      worldMapTiles.innerHTML = html;
+      if (z < 5) {
+        worldMapHubs.innerHTML = "";
+      } else {
+        let dots = "";
+        const pad = 8;
+        for (const hub of getTransportHubs()) {
+          const hx = mercX(hub.lon, z) - x0;
+          const hy = mercY(hub.lat, z) - y0;
+          if (hx < -pad || hy < -pad || hx > w + pad || hy > h + pad) continue;
+          dots += `<div class="wm-hub ${hub.kind}" title="${hub.name}" style="left:${hx}px;top:${hy}px"></div>`;
+        }
+        worldMapHubs.innerHTML = dots;
+      }
+    }
+    const px = mercX(playerLon, z) - x0;
+    const py = mercY(playerLat, z) - y0;
+    worldMapYou.style.left = `${px}px`;
+    worldMapYou.style.top = `${py}px`;
+  };
+  const zoomWorldMap = (delta: number, cx?: number, cy?: number) => {
+    const w = worldMapView.clientWidth || 1;
+    const h = worldMapView.clientHeight || 1;
+    const z0 = wmZ;
+    wmZ = Math.max(2, Math.min(18, wmZ + delta));
+    if (cx != null && cy != null && wmZ !== z0) {
+      const before = unmerc(mercX(wmLon, z0) - w / 2 + cx, mercY(wmLat, z0) - h / 2 + cy, z0);
+      const after = unmerc(mercX(wmLon, wmZ) - w / 2 + cx, mercY(wmLat, wmZ) - h / 2 + cy, wmZ);
+      wmLat += before.lat - after.lat;
+      wmLon = wrapLon(wmLon + before.lon - after.lon);
+    }
+    wmTileKey = "";
+  };
+  document.getElementById("geo-map")!.addEventListener("click", (e) => {
+    e.stopPropagation();
+    handlers.onToggleMap();
+  });
+  document.getElementById("world-map-close")!.addEventListener("click", () => handlers.onToggleMap());
+  document.getElementById("world-map-plus")!.addEventListener("click", () => zoomWorldMap(1));
+  document.getElementById("world-map-minus")!.addEventListener("click", () => zoomWorldMap(-1));
+  worldMapView.addEventListener(
+    "wheel",
+    (e) => {
+      e.preventDefault();
+      const r = worldMapView.getBoundingClientRect();
+      zoomWorldMap(e.deltaY < 0 ? 1 : -1, e.clientX - r.left, e.clientY - r.top);
+    },
+    { passive: false },
+  );
+  worldMapView.addEventListener("pointerdown", (e) => {
+    wmDrag = { x: e.clientX, y: e.clientY, lat: wmLat, lon: wmLon };
+    worldMapView.setPointerCapture(e.pointerId);
+  });
+  worldMapView.addEventListener("pointermove", (e) => {
+    if (!wmDrag) return;
+    const z = Math.round(wmZ);
+    const dx = e.clientX - wmDrag.x;
+    const dy = e.clientY - wmDrag.y;
+    const a = unmerc(mercX(wmDrag.lon, z) - dx, mercY(wmDrag.lat, z) - dy, z);
+    wmLat = a.lat;
+    wmLon = a.lon;
+    wmTileKey = "";
+  });
+  worldMapView.addEventListener("pointerup", () => {
+    wmDrag = null;
+  });
+  worldMapView.addEventListener("pointercancel", () => {
+    wmDrag = null;
+  });
+
+  const lon2tile = (lon: number, z: number) => ((lon + 180) / 360) * 2 ** z;
+  const lat2tile = (lat: number, z: number) => {
+    const r = (lat * Math.PI) / 180;
+    return (1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * 2 ** z;
+  };
+  const fmtDeg = (v: number, pos: string, neg: string) => {
+    const a = Math.abs(v);
+    return `${a.toFixed(4)}° ${v >= 0 ? pos : neg}`;
+  };
+  const syncGeoMap = (x: number, z: number, facing: number, fps: boolean) => {
+    const { lat, lon } = gameToLatLon(x, z);
+    const elev = Math.round(sampleTerrain(x, z).elev);
+    geoCoords.textContent = `${fmtDeg(lat, "N", "S")} · ${fmtDeg(lon, "E", "O")} · ${elev} m`;
+    syncPlace(lat, lon);
+    geoRot.style.transform = fps
+      ? `translate(-50%, -50%) rotate(${(facing * 180) / Math.PI}deg)`
+      : "translate(-50%, -50%)";
+    const tx = lon2tile(lon, GEO_Z);
+    const ty = lat2tile(lat, GEO_Z);
+    const ix = Math.floor(tx);
+    const iy = Math.floor(ty);
+    const key = `${ix},${iy}`;
+    if (key !== lastTileKey) {
+      lastTileKey = key;
+      let html = "";
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const xTile = ix + dx;
+          const yTile = iy + dy;
+          html += `<img alt="" src="https://tile.openstreetmap.org/${GEO_Z}/${xTile}/${yTile}.png" style="left:${(dx + 1) * 33.333}%;top:${(dy + 1) * 33.333}%">`;
+        }
+      }
+      geoTiles.innerHTML = html;
+    }
+    const fx = tx - ix;
+    const fy = ty - iy;
+    geoTiles.style.transform = `translate(${(0.5 - fx) * 33.333}%, ${(0.5 - fy) * 33.333}%)`;
+  };
 
   let lastKey = "";
   let tipItem: ItemInstance | null = null;
@@ -264,7 +478,6 @@ export function bindHud(handlers: {
       .join("");
 
     const slotGlyph: Record<EquipSlotId, string> = {
-      amulet: `<svg class="eq-glyph" viewBox="0 0 24 24"><path d="M12 3l2.2 4.4 4.8.7-3.5 3.4.8 4.8L12 14.8 7.7 16.3l.8-4.8L5 8.1l4.8-.7z"/></svg>`,
       helmet: `<svg class="eq-glyph" viewBox="0 0 24 24"><path d="M5 14c0-4.5 3-8 7-8s7 3.5 7 8v2H5v-2z"/><path d="M5 16h14v2.5c0 .8-.7 1.5-1.5 1.5h-11C5.7 20 5 19.3 5 18.5V16z"/></svg>`,
       weapon: `<svg class="eq-glyph" viewBox="0 0 24 24"><path d="M14 3l7 7-1.5 1.5-2.2-2.2-6.6 6.6-3.2-.5-.5-3.2 6.6-6.6-2.2-2.2z"/><path d="M8.5 15.5L5 19"/></svg>`,
       armor: `<svg class="eq-glyph" viewBox="0 0 24 24"><path d="M12 3l6 2v4c0 5-2.5 8.5-6 10-3.5-1.5-6-5-6-10V5l6-2z"/><path d="M12 7v10"/></svg>`,
@@ -273,8 +486,6 @@ export function bindHud(handlers: {
       belt: `<svg class="eq-glyph" viewBox="0 0 24 24"><path d="M3 11h18v3H3z"/><rect x="10" y="10" width="4" height="5" rx="0.5"/></svg>`,
       pants: `<svg class="eq-glyph" viewBox="0 0 24 24"><path d="M8 4h8l-.5 5L17 20h-3.2l-1.3-8h-.8L10.2 20H7L8.5 9z"/></svg>`,
       boots: `<svg class="eq-glyph" viewBox="0 0 24 24"><path d="M9 4h4v9h5l2 3.5H8.5C7 16.5 6 15 6 13.2V4z"/></svg>`,
-      ring1: `<svg class="eq-glyph" viewBox="0 0 24 24"><circle cx="12" cy="13" r="5.5"/><path d="M10 7.5l2-3 2 3"/></svg>`,
-      ring2: `<svg class="eq-glyph" viewBox="0 0 24 24"><circle cx="12" cy="13" r="5.5"/><path d="M10 7.5l2-3 2 3"/></svg>`,
     };
 
     const eqSlot = (slot: EquipSlotId, cls = "") => {
@@ -304,7 +515,6 @@ export function bindHud(handlers: {
         <div class="inv-equip">
           <div class="inv-section">Equipo</div>
           <div class="paper-doll">
-            <div class="pd-amulet">${eqSlot("amulet", "xs")}</div>
             <div class="pd-helmet">${eqSlot("helmet")}</div>
             <div class="pd-weapon">${eqSlot("weapon", "lg")}</div>
             <div class="pd-armor">${eqSlot("armor", "lg")}</div>
@@ -313,8 +523,6 @@ export function bindHud(handlers: {
             <div class="pd-belt">${eqSlot("belt", "sm")}</div>
             <div class="pd-pants">${eqSlot("pants", "sm")}</div>
             <div class="pd-boots">${eqSlot("boots", "sm")}</div>
-            <div class="pd-ring1">${eqSlot("ring1", "xs")}</div>
-            <div class="pd-ring2">${eqSlot("ring2", "xs")}</div>
           </div>
         </div>
         <div class="inv-storage">
@@ -397,6 +605,19 @@ export function bindHud(handlers: {
     const cd = p.attackCooldown;
     const cdPct = cd > 0 ? Math.min(100, (cd / 0.55) * 100) : 0;
 
+    compassRose.style.transform = `rotate(${(world.player.facing * 180) / Math.PI}deg)`;
+    syncGeoMap(p.pos.x, p.pos.y, p.facing, document.body.classList.contains("fps"));
+    const geo = gameToLatLon(p.pos.x, p.pos.y);
+    if (world.mapOpen) {
+      if (!worldMapEl.classList.contains("open")) {
+        wmLat = geo.lat;
+        wmLon = geo.lon;
+        wmZ = 5;
+        wmTileKey = "";
+        worldMapEl.classList.add("open");
+      }
+      paintWorldMap(geo.lat, geo.lon);
+    } else worldMapEl.classList.remove("open");
     hpFill.style.height = `${hpPct}%`;
     hpLabel.textContent = `${Math.ceil(p.hp)}/${p.maxHp}`;
     enFill.style.height = `${enPct}%`;
@@ -447,7 +668,7 @@ export function bindHud(handlers: {
     const bits: string[] = [];
     for (const ai of world.ais) {
       if (!ai.alive) continue;
-      const scr = project(ai.pos.x, ai.pos.y, 1.55);
+      const scr = project(ai.pos.x, ai.pos.y, sampleTerrain(ai.pos.x, ai.pos.y).h + ai.height + 1.85);
       if (!scr.visible) continue;
       const pct = Math.max(0, (ai.hp / ai.maxHp) * 100);
       bits.push(
@@ -455,7 +676,7 @@ export function bindHud(handlers: {
       );
     }
     for (const dmg of world.damagePopups) {
-      const scr = project(dmg.pos.x, dmg.pos.y, 1.2 + dmg.rise);
+      const scr = project(dmg.pos.x, dmg.pos.y, sampleTerrain(dmg.pos.x, dmg.pos.y).h + 1.4 + dmg.rise);
       if (!scr.visible) continue;
       const alpha = Math.max(0, dmg.life / dmg.maxLife);
       bits.push(

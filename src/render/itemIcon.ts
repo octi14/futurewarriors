@@ -133,31 +133,31 @@ export function itemTooltipHtml(item: ItemInstance): string {
     `<div class="tt-name" style="color:${nameColor}">${item.name}</div>`,
     `<div class="tt-meta">${RARITY_LABEL_ES[rarity] ?? rarity} · ${item.kind} · ${item.equipSlot}</div>`,
   ];
-  if (s.damage) lines.push(`<div class="tt-stat">Daño <b>${s.damage}</b></div>`);
-  if (s.element && s.elementDamage)
-    lines.push(
-      `<div class="tt-stat">${ELEMENT_LABEL_ES[s.element]} <b>+${s.elementDamage}%</b></div>`,
-    );
-  if (s.reach) lines.push(`<div class="tt-stat">Alcance <b>${s.reach}</b></div>`);
-  if (s.attackSpeed) lines.push(`<div class="tt-stat">Vel. ataque <b>${s.attackSpeed}</b></div>`);
-  if (s.attackSpeedPct) lines.push(`<div class="tt-stat">Vel. ataque <b>${s.attackSpeedPct > 0 ? "+" : ""}${s.attackSpeedPct}%</b></div>`);
-  if (s.critChance) lines.push(`<div class="tt-stat">Crítico <b>${Math.round(s.critChance * 100)}%</b></div>`);
-  if (s.stunChance) lines.push(`<div class="tt-stat">Aturdir <b>${Math.round(s.stunChance * 100)}%</b></div>`);
-  if (s.armor) lines.push(`<div class="tt-stat">Armadura <b>${s.armor}</b></div>`);
-  if (s.moveSpeedMult !== 1) {
+  const gearArmor = item.kind === "boots" || item.kind === "gloves" || item.kind === "shield" || item.kind === "helmet" || item.kind === "armor" || item.kind === "pants";
+  const isWeapon = item.kind === "sword" || item.kind === "axe" || item.kind === "club" || item.kind === "throw" || item.kind === "bow" || item.kind === "crossbow";
+  const attr = (label: string, val: string) => `<div class="tt-stat tt-attr">${label} <b>${val}</b></div>`;
+  const mod = (label: string, val: string) => `<div class="tt-stat tt-mod">${label} <b>${val}</b></div>`;
+  if (s.damage) lines.push(attr("Daño", String(s.damage)));
+  if (s.element && s.elementDamage) lines.push(mod(`${ELEMENT_LABEL_ES[s.element]}`, `+${s.elementDamage}%`));
+  if (isWeapon) {
+    lines.push(attr("Alcance", String(s.reach)));
+    lines.push(attr("Vel. ataque", String(s.attackSpeed)));
+  } else if (s.reach) lines.push(attr("Alcance", String(s.reach)));
+  if (s.attackSpeedPct) lines.push(mod("Vel. ataque", `${s.attackSpeedPct > 0 ? "+" : ""}${s.attackSpeedPct}%`));
+  if (s.critChance) lines.push(mod("Crítico", `${Math.round(s.critChance * 100)}%`));
+  if (s.stunChance) lines.push(mod("Aturdir", `${Math.round(s.stunChance * 100)}%`));
+  if (gearArmor) lines.push(attr("Armadura", String(s.armor ?? 0)));
+  else if (s.armor) lines.push(mod("Armadura", String(s.armor)));
+  if (item.kind === "boots" || s.moveSpeedMult !== 1) {
     const pct = Math.round((s.moveSpeedMult - 1) * 1000) / 10;
-    lines.push(
-      `<div class="tt-stat">Vel. movimiento <b>${pct >= 0 ? "+" : ""}${pct}%</b></div>`,
-    );
+    const line = `${pct >= 0 ? "+" : ""}${pct}%`;
+    lines.push(item.kind === "boots" ? attr("Vel. movimiento", line) : mod("Vel. movimiento", line));
   }
-  if (s.maxHpBonus) lines.push(`<div class="tt-stat">HP máx. <b>+${s.maxHpBonus}</b></div>`);
-  if (s.hpRegenPct) lines.push(`<div class="tt-stat">Reg. vida <b>${s.hpRegenPct > 0 ? "+" : ""}${s.hpRegenPct}%</b></div>`);
-  if (s.energyRegenPct) lines.push(`<div class="tt-stat">Reg. energía <b>${s.energyRegenPct > 0 ? "+" : ""}${s.energyRegenPct}%</b></div>`);
-  if (s.maxEnergyPct) lines.push(`<div class="tt-stat">Energía máx. <b>${s.maxEnergyPct > 0 ? "+" : ""}${s.maxEnergyPct}%</b></div>`);
-  if (s.woundChance)
-    lines.push(
-      `<div class="tt-stat">Herida abierta <b>${Math.round(s.woundChance * 100)}%</b></div>`,
-    );
+  if (s.maxHpBonus) lines.push(mod("HP máx.", `+${s.maxHpBonus}`));
+  if (s.hpRegenPct) lines.push(mod("Reg. vida", `${s.hpRegenPct > 0 ? "+" : ""}${s.hpRegenPct}%`));
+  if (s.energyRegenPct) lines.push(mod("Reg. energía", `${s.energyRegenPct > 0 ? "+" : ""}${s.energyRegenPct}%`));
+  if (s.maxEnergyPct) lines.push(mod("Energía máx.", `${s.maxEnergyPct > 0 ? "+" : ""}${s.maxEnergyPct}%`));
+  if (s.woundChance) lines.push(mod("Herida abierta", `${Math.round(s.woundChance * 100)}%`));
   if (item.easterEgg) lines.push(`<div class="tt-meta">Easter egg</div>`);
   return lines.join("");
 }

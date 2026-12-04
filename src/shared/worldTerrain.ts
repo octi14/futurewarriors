@@ -1,0 +1,502 @@
+/** Escala horizontal 1:4 respecto de la Tierra (PLAN) - 1:10 para el terreno real. */
+export const WORLD_SCALE = 1 / 40;
+/** Relieve visual (metros reales → altura de juego). */
+const VERT = WORLD_SCALE * 0.9;
+const M_PER_DEG = 111_320;
+const TILE_Z = 12;
+const TILE_URL = (z: number, x: number, y: number) =>
+  `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
+
+let originLat = 0;
+let originLon = 0;
+let dirty = false;
+const tiles = new Map<string, Float32Array>();
+const loading = new Set<string>();
+
+export function getOrigin(): { lat: number; lon: number } {
+  return { lat: originLat, lon: originLon };
+}
+
+export function setOrigin(lat: number, lon: number): void {
+  originLat = lat;
+  originLon = lon;
+}
+
+export function terrainDirty(): boolean {
+  const d = dirty;
+  dirty = false;
+  return d;
+}
+
+export function gameToLatLon(x: number, z: number): { lat: number; lon: number } {
+  const east = x / WORLD_SCALE;
+  const north = -z / WORLD_SCALE;
+  const lat = originLat + north / M_PER_DEG;
+  const cos = Math.max(0.15, Math.cos((lat * Math.PI) / 180));
+  const lon = originLon + east / (M_PER_DEG * cos);
+  return { lat, lon };
+}
+
+function lonLatToTile(lon: number, lat: number, z: number): { tx: number; ty: number; fx: number; fy: number } {
+  const n = 2 ** z;
+  const xf = ((lon + 180) / 360) * n;
+  const r = (lat * Math.PI) / 180;
+  const yf = ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n;
+  const tx = Math.floor(xf);
+  const ty = Math.floor(yf);
+  return { tx, ty, fx: xf - tx, fy: yf - ty };
+}
+
+function keyOf(z: number, x: number, y: number): string {
+  return `${z}/${x}/${y}`;
+}
+
+const SATW_Z = 11;
+const satwMask = new Map<string, Uint8Array>();
+const satwLoading = new Set<string>();
+
+function topoWater(r: number, g: number, b: number): boolean {
+  return b > 150 && g > 135 && r < 200 && b >= g - 4 && b - r > 26 && g - r > 6;
+}
+
+function imgWater(r: number, g: number, b: number): boolean {
+  const lum = 0.3 * r + 0.59 * g + 0.11 * b;
+  return b - r > 12 && b >= g - 6 && lum < 140 && b > 30 && r < 115;
+}
+
+function requestSatWater(z: number, x: number, y: number): void {
+  const n = 2 ** z;
+  x = ((x % n) + n) % n;
+  if (y < 0 || y >= n) return;
+  const key = keyOf(z, x, y);
+  if (satwMask.has(key) || satwLoading.has(key)) return;
+  satwLoading.add(key);
+  const load = (url: string) =>
+    new Promise<ImageData | null>((resolve) => {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = () => {
+        const c = document.createElement("canvas");
+        c.width = img.width;
+        c.height = img.height;
+        const ctx = c.getContext("2d")!;
+        ctx.drawImage(img, 0, 0);
+        resolve(ctx.getImageData(0, 0, img.width, img.height));
+      };
+      img.onerror = () => resolve(null);
+      img.src = url;
+    });
+  void Promise.all([
+    load(`https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`),
+    load(`https://services.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/${z}/${y}/${x}`),
+  ]).then(([img, topo]) => {
+    satwLoading.delete(key);
+    if (!img || !topo) return;
+    const w = 64;
+    const mask = new Uint8Array(w * w);
+    const sw = img.width;
+    const step = sw / w;
+    for (let py = 0; py < w; py++) {
+      for (let px = 0; px < w; px++) {
+        const ix = (Math.min(sw - 1, Math.floor((px + 0.5) * step)) + Math.min(sw - 1, Math.floor((py + 0.5) * step)) * sw) * 4;
+        const tx = (Math.min(topo.width - 1, Math.floor((px + 0.5) * step)) + Math.min(topo.width - 1, Math.floor((py + 0.5) * step)) * topo.width) * 4;
+        const ir = img.data[ix]!;
+        const ig = img.data[ix + 1]!;
+        const ib = img.data[ix + 2]!;
+        const tr = topo.data[tx]!;
+        const tg = topo.data[tx + 1]!;
+        const tb = topo.data[tx + 2]!;
+        const tw = topoWater(tr, tg, tb);
+        const iw = imgWater(ir, ig, ib);
+        mask[py * w + px] = tw && iw ? 255 : tw ? 170 : iw ? 90 : 0;
+      }
+    }
+    satwMask.set(key, mask);
+    dirty = true;
+  });
+}
+
+function sampleSatWater(lon: number, lat: number): number {
+  const { tx, ty, fx, fy } = lonLatToTile(lon, lat, SATW_Z);
+  requestSatWater(SATW_Z, tx, ty);
+  const mask = satwMask.get(keyOf(SATW_Z, tx, ty));
+  if (!mask) return 0;
+  const w = 64;
+  const px = Math.max(0, Math.min(w - 1, Math.floor(fx * w)));
+  const py = Math.max(0, Math.min(w - 1, Math.floor(fy * w)));
+  return mask[py * w + px]! / 255;
+}
+
+function requestTile(z: number, x: number, y: number): void {
+  const n = 2 ** z;
+  x = ((x % n) + n) % n;
+  if (y < 0 || y >= n) return;
+  const key = keyOf(z, x, y);
+  if (tiles.has(key) || loading.has(key)) return;
+  loading.add(key);
+  const img = new Image();
+  img.crossOrigin = "anonymous";
+  img.onload = () => {
+    const c = document.createElement("canvas");
+    c.width = img.width;
+    c.height = img.height;
+    const ctx = c.getContext("2d")!;
+    ctx.drawImage(img, 0, 0);
+    const pix = ctx.getImageData(0, 0, img.width, img.height).data;
+    const elev = new Float32Array(img.width * img.height);
+    for (let i = 0; i < elev.length; i++) {
+      const o = i * 4;
+      elev[i] = pix[o]! * 256 + pix[o + 1]! + pix[o + 2]! / 256 - 32768;
+    }
+    tiles.set(key, elev);
+    loading.delete(key);
+    dirty = true;
+  };
+  img.onerror = () => loading.delete(key);
+  img.src = TILE_URL(z, x, y);
+}
+
+function sampleTile(z: number, lon: number, lat: number): number | null {
+  const { tx, ty, fx, fy } = lonLatToTile(lon, lat, z);
+  requestTile(z, tx, ty);
+  const data = tiles.get(keyOf(z, tx, ty));
+  if (!data) return null;
+  const w = Math.sqrt(data.length);
+  const px = Math.max(0, Math.min(w - 1, fx * (w - 1)));
+  const py = Math.max(0, Math.min(w - 1, fy * (w - 1)));
+  const x0 = Math.floor(px);
+  const y0 = Math.floor(py);
+  const x1 = Math.min(w - 1, x0 + 1);
+  const y1 = Math.min(w - 1, y0 + 1);
+  const a = px - x0;
+  const b = py - y0;
+  const e00 = data[y0 * w + x0]!;
+  const e10 = data[y0 * w + x1]!;
+  const e01 = data[y1 * w + x0]!;
+  const e11 = data[y1 * w + x1]!;
+  return e00 * (1 - a) * (1 - b) + e10 * a * (1 - b) + e01 * (1 - a) * b + e11 * a * b;
+}
+
+function waitTile(z: number, lon: number, lat: number): Promise<number> {
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    const tick = () => {
+      const e = sampleTile(z, lon, lat);
+      if (e != null) {
+        resolve(e);
+        return;
+      }
+      if (Date.now() - t0 > 9000) {
+        resolve(-1);
+        return;
+      }
+      setTimeout(tick, 80);
+    };
+    tick();
+  });
+}
+
+/** Metros reales (DEM). */
+export function elevationMeters(x: number, z: number): number {
+  const { lat, lon } = gameToLatLon(x, z);
+  return sampleTile(TILE_Z, lon, lat) ?? 0;
+}
+
+export function latLonToGame(lat: number, lon: number): { x: number; z: number } {
+  const north = (lat - originLat) * M_PER_DEG;
+  const east = (lon - originLon) * M_PER_DEG * Math.max(0.15, Math.cos((lat * Math.PI) / 180));
+  return { x: east * WORLD_SCALE, z: -north * WORLD_SCALE };
+}
+
+function elevAt(x: number, z: number): number | null {
+  const { lat, lon } = gameToLatLon(x, z);
+  return sampleTile(TILE_Z, lon, lat);
+}
+
+type Seg = { ax: number; az: number; bx: number; bz: number; hw: number; fx: number; fz: number };
+type Ring = { pts: { x: number; z: number }[]; minX: number; maxX: number; minZ: number; maxZ: number };
+
+const HASH = 40;
+let waterKey = "";
+let waterBusy = false;
+const segs: Seg[] = [];
+const rings: Ring[] = [];
+const segHash = new Map<string, number[]>();
+
+function cellKey(cx: number, cz: number): string {
+  return `${cx},${cz}`;
+}
+
+function distSeg(px: number, pz: number, s: Seg): number {
+  const abx = s.bx - s.ax;
+  const abz = s.bz - s.az;
+  const t = Math.max(0, Math.min(1, ((px - s.ax) * abx + (pz - s.az) * abz) / (abx * abx + abz * abz || 1)));
+  return Math.hypot(px - (s.ax + abx * t), pz - (s.az + abz * t));
+}
+
+function inRing(px: number, pz: number, r: Ring): boolean {
+  if (px < r.minX || px > r.maxX || pz < r.minZ || pz > r.maxZ) return false;
+  let hit = false;
+  const pts = r.pts;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const yi = pts[i]!.z;
+    const yj = pts[j]!.z;
+    const xi = pts[i]!.x;
+    const xj = pts[j]!.x;
+    if (yi > pz !== yj > pz && px < ((xj - xi) * (pz - yi)) / (yj - yi + 1e-9) + xi) hit = !hit;
+  }
+  return hit;
+}
+
+function rebuildHash(): void {
+  segHash.clear();
+  segs.forEach((s, i) => {
+    const x0 = Math.floor(Math.min(s.ax, s.bx) / HASH) - 1;
+    const x1 = Math.floor(Math.max(s.ax, s.bx) / HASH) + 1;
+    const z0 = Math.floor(Math.min(s.az, s.bz) / HASH) - 1;
+    const z1 = Math.floor(Math.max(s.az, s.bz) / HASH) + 1;
+    for (let cz = z0; cz <= z1; cz++) {
+      for (let cx = x0; cx <= x1; cx++) {
+        const k = cellKey(cx, cz);
+        const arr = segHash.get(k);
+        if (arr) arr.push(i);
+        else segHash.set(k, [i]);
+      }
+    }
+  });
+}
+
+function widthOf(tags: Record<string, string>): number {
+  const ww = tags.waterway ?? "";
+  if (ww === "river" || ww === "riverbank") return 22;
+  if (ww === "canal") return 12;
+  if (ww === "stream" || ww === "ditch" || ww === "drain") return 9;
+  return 16;
+}
+
+function nearestSeg(x: number, z: number): { s: Seg; d: number } | null {
+  let best = 1e9;
+  let hit: Seg | null = null;
+  const c0 = Math.floor(x / HASH);
+  const c1 = Math.floor(z / HASH);
+  for (let cz = c1 - 1; cz <= c1 + 1; cz++) {
+    for (let cx = c0 - 1; cx <= c0 + 1; cx++) {
+      const list = segHash.get(cellKey(cx, cz));
+      if (!list) continue;
+      for (const i of list) {
+        const s = segs[i]!;
+        const d = distSeg(x, z, s);
+        if (d < best) {
+          best = d;
+          hit = s;
+        }
+      }
+    }
+  }
+  return hit ? { s: hit, d: best } : null;
+}
+
+function queryWater(x: number, z: number): {
+  water: boolean;
+  bank: boolean;
+  carve: number;
+  depth: number;
+  flowX: number;
+  flowZ: number;
+} {
+  for (const r of rings) {
+    if (inRing(x, z, r)) return { water: true, bank: false, carve: 1.15, depth: 1, flowX: 0.04, flowZ: 0.02 };
+  }
+  const n = nearestSeg(x, z);
+  if (!n) return { water: false, bank: false, carve: 0, depth: 0, flowX: 0, flowZ: 1 };
+  const { s, d } = n;
+  if (d <= s.hw) {
+    const depth = Math.max(0.15, 1 - d / s.hw);
+    return { water: true, bank: false, carve: 0.55 + depth * 0.95, depth, flowX: s.fx, flowZ: s.fz };
+  }
+  if (d <= s.hw * 2.4) {
+    const u = 1 - (d - s.hw) / (s.hw * 1.4);
+    return { water: false, bank: true, carve: 0.28 * u, depth: 0, flowX: s.fx, flowZ: s.fz };
+  }
+  return { water: false, bank: false, carve: 0, depth: 0, flowX: s.fx, flowZ: s.fz };
+}
+
+/** 0 lejos … 1 en el agua. */
+export function waterProximity(x: number, z: number, hear = 48): number {
+  const elev = elevAt(x, z);
+  if (elev != null && elev <= 0) return 1;
+  for (const r of rings) {
+    if (inRing(x, z, r)) return 1;
+  }
+  let best = hear;
+  const span = Math.ceil(hear / HASH) + 1;
+  const c0 = Math.floor(x / HASH);
+  const c1 = Math.floor(z / HASH);
+  for (let cz = c1 - span; cz <= c1 + span; cz++) {
+    for (let cx = c0 - span; cx <= c0 + span; cx++) {
+      const list = segHash.get(cellKey(cx, cz));
+      if (!list) continue;
+      for (const i of list) {
+        const s = segs[i]!;
+        const d = Math.max(0, distSeg(x, z, s) - s.hw);
+        if (d < best) best = d;
+      }
+    }
+  }
+  return Math.max(0, 1 - best / hear);
+}
+
+let waterCx = 0;
+let waterCz = 0;
+let waterReady = false;
+let waterFailUntil = 0;
+const WATER_M = 16_000;
+
+export function ensureOsmWater(ox: number, oz: number, _tile: number): void {
+  if (waterBusy || Date.now() < waterFailUntil) return;
+  const half = WATER_M * WORLD_SCALE;
+  if (waterReady && Math.hypot(ox - waterCx, oz - waterCz) < half * 0.55) return;
+  const step = Math.max(40, half * 0.8);
+  const cx = Math.round(ox / step) * step;
+  const cz = Math.round(oz / step) * step;
+  const key = `${cx.toFixed(0)}:${cz.toFixed(0)}`;
+  if (key === waterKey) return;
+  waterBusy = true;
+  const pts = [
+    gameToLatLon(cx - half, cz - half),
+    gameToLatLon(cx + half, cz - half),
+    gameToLatLon(cx - half, cz + half),
+    gameToLatLon(cx + half, cz + half),
+  ];
+  const s = Math.min(...pts.map((p) => p.lat));
+  const n = Math.max(...pts.map((p) => p.lat));
+  const w = Math.min(...pts.map((p) => p.lon));
+  const e = Math.max(...pts.map((p) => p.lon));
+  const bb = `${s},${w},${n},${e}`;
+  const q = `[out:json][timeout:25][maxsize:12000000];(way["natural"="water"](${bb});way["natural"="bay"](${bb});way["natural"="wetland"](${bb});way["landuse"="reservoir"](${bb});way["landuse"="basin"](${bb});way["waterway"~"^(river|riverbank|canal|stream)$"](${bb});relation["natural"="water"](${bb});relation["waterway"="riverbank"](${bb}););out geom qt;`;
+  void fetch("https://overpass-api.de/api/interpreter", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+    body: `data=${encodeURIComponent(q)}`,
+  })
+    .then((r) => {
+      if (!r.ok) throw new Error(String(r.status));
+      return r.json();
+    })
+    .then((json: { elements?: { type: string; tags?: Record<string, string>; geometry?: { lat: number; lon: number }[] }[] }) => {
+      const nextSegs: Seg[] = [];
+      const nextRings: Ring[] = [];
+      for (const el of json.elements ?? []) {
+        const g = el.geometry;
+        if (!g || g.length < 2) continue;
+        const tags = el.tags ?? {};
+        const closed = g.length > 3 && g[0]!.lat === g[g.length - 1]!.lat && g[0]!.lon === g[g.length - 1]!.lon;
+        const lake = tags.natural === "water" || tags.water != null || tags.waterway === "riverbank";
+        if (lake && closed) {
+          const poly = g.map((p) => latLonToGame(p.lat, p.lon));
+          nextRings.push({
+            pts: poly,
+            minX: Math.min(...poly.map((p) => p.x)),
+            maxX: Math.max(...poly.map((p) => p.x)),
+            minZ: Math.min(...poly.map((p) => p.z)),
+            maxZ: Math.max(...poly.map((p) => p.z)),
+          });
+        }
+        const hw = lake ? 26 : widthOf(tags);
+        for (let i = 1; i < g.length; i++) {
+          const a = latLonToGame(g[i - 1]!.lat, g[i - 1]!.lon);
+          const b = latLonToGame(g[i]!.lat, g[i]!.lon);
+          const fx = b.x - a.x;
+          const fz = b.z - a.z;
+          const len = Math.hypot(fx, fz) || 1;
+          nextSegs.push({ ax: a.x, az: a.z, bx: b.x, bz: b.z, hw, fx: fx / len, fz: fz / len });
+        }
+      }
+      segs.length = 0;
+      rings.length = 0;
+      segs.push(...nextSegs);
+      rings.push(...nextRings);
+      rebuildHash();
+      waterKey = key;
+      waterCx = cx;
+      waterCz = cz;
+      waterReady = true;
+      dirty = true;
+    })
+    .catch(() => {
+      waterFailUntil = Date.now() + 40_000;
+    })
+    .finally(() => {
+      waterBusy = false;
+    });
+}
+
+export function sampleTerrain(x: number, z: number): {
+  h: number;
+  water: boolean;
+  elev: number;
+  flowX: number;
+  flowZ: number;
+  depth: number;
+  surface: number;
+} {
+  const elev = elevAt(x, z);
+  if (elev == null) return { h: 0, water: false, elev: 0, flowX: 0, flowZ: 0, depth: 0, surface: 0 };
+  const { lat, lon } = gameToLatLon(x, z);
+  const satW = sampleSatWater(lon, lat);
+  const wq = queryWater(x, z);
+  const step = 10;
+  const eL = elevAt(x - step, z);
+  const eR = elevAt(x + step, z);
+  const eN = elevAt(x, z - step);
+  const eS = elevAt(x, z + step);
+  let gx = 0;
+  let gz = 0;
+  if (eL != null && eR != null && eN != null && eS != null) {
+    gx = eL - eR;
+    gz = eN - eS;
+    const gl = Math.hypot(gx, gz) || 1;
+    gx /= gl;
+    gz /= gl;
+  }
+  let flowX = wq.flowX;
+  let flowZ = wq.flowZ;
+  if (wq.water || wq.bank) {
+    const along = Math.max(0, flowX * gx + flowZ * gz);
+    const sign = along >= 0 ? 1 : -1;
+    flowX = wq.flowX * sign * 0.62 + gx * 0.38;
+    flowZ = wq.flowZ * sign * 0.62 + gz * 0.38;
+    const fl = Math.hypot(flowX, flowZ) || 1;
+    flowX /= fl;
+    flowZ /= fl;
+  }
+  if (elev <= 0) {
+    return { h: -4.2, water: true, elev, flowX: flowX || 0.2, flowZ: flowZ || 0.35, depth: 1, surface: -0.18 };
+  }
+  const satLake = !wq.water && satW >= 0.65 && elev < 450;
+  const water = wq.water || satLake;
+  const depth = wq.water ? wq.depth : satLake ? Math.max(0.35, Math.min(1, 1 - elev / 90)) : 0;
+  const carve = wq.water || wq.bank ? wq.carve : satLake ? 0.5 + depth * 0.75 : 0;
+  const surface = elev * VERT;
+  const h = water || wq.bank ? surface - carve : surface;
+  const waterY = water ? surface - 0.18 : surface;
+  return { h, water, elev, flowX, flowZ, depth, surface: waterY };
+}
+
+export async function pickRandomLandOrigin(): Promise<{ lat: number; lon: number; elev: number }> {
+  for (let i = 0; i < 48; i++) {
+    const lat = Math.random() * 100 - 50;
+    const lon = Math.random() * 360 - 180;
+    const elev = await waitTile(TILE_Z, lon, lat);
+    if (elev > 8 && elev < 3800) {
+      setOrigin(lat, lon);
+      const around = gameToLatLon(40, 40);
+      sampleTile(TILE_Z, around.lon, around.lat);
+      sampleTile(TILE_Z, lon, lat);
+      return { lat, lon, elev };
+    }
+  }
+  setOrigin(-34.6037, -58.3816);
+  const elev = await waitTile(TILE_Z, -58.3816, -34.6037);
+  return { lat: -34.6037, lon: -58.3816, elev };
+}

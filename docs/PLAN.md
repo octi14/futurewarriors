@@ -4,9 +4,9 @@ Fuente: plan Cursor `mmo_planeta_fases`. Documento maestro de arquitectura y fas
 
 # MMO planeta — documento maestro de arquitectura y fases
 
-Este documento es la **fuente de verdad** del proyecto. No descartar visiones futuras al codear Fase 0: la Fase 0 debe dejar ganchos (módulos, seeds, sim desacoplada) alineados con lo de abajo, aunque no implemente multiplayer ni planeta todavía.
+Este documento es la **fuente de verdad** del proyecto.
 
-**Gate de producto:** implementar solo Fase 0 ahora. Tras jugarla, decidir si las fases 1+ siguen, cambian, se suspenden o se cancelan. Hasta ese review, las fases 1+ son **especificación futura**, no backlog automático de código.
+**Estado (2026-11-30):** Fase 0 **hecha**. Fase **1a** (offline, sin red) **en curso**. **1b** y fases 2+ siguen bloqueadas: no hay host de juego. Mongo Atlas sigue opcional.
 
 ---
 
@@ -76,7 +76,7 @@ Una costa puede verse “realista”, medir X metros de juego a escala 1:4, y un
 - Alternativa a evaluar más tarde: tercera persona / 3D tradicional.
 - Criterios de evaluación: rendimiento, inmersión, exploración, combate, visibilidad, complejidad de desarrollo, representación de mundo gigantesco.
 - Estética atractiva **sin** hiperrealismo. Prioridad: coherencia visual, reconocimiento geográfico, eficiencia.
-- **Fase 0 usa isométrica** y no bloquea un cambio posterior si el review lo pide.
+- **Hecho:** cámara isométrica 3D + primera persona (toggle V / botón), brújula N = −Z.
 
 ---
 
@@ -151,7 +151,7 @@ Familias objetivo (casi infinitas variantes):
 
 - Espadas, hachas, arcos, ballestas, escudos.
 - Armaduras, cascos, botas, guantes.
-- Anillos, amuletos (solo si aportan stats vitales/combate/locomoción).
+- Anillos y amuletos: **eliminados** (no reintroducir).
 - Pociones / consumibles vitales.
 - Materiales y herramientas **si** sirven al loop (crafting útil); si no, posponer.
 - **Prohibido por ahora:** ítems solo decorativos / cosméticos sin efecto.
@@ -235,11 +235,11 @@ Requisito confirmado a medio plazo: chat de voz espacial/por radio de proximidad
 | Capa | Fase 0 (ahora) | Proyección post-gate |
 |---|---|---|
 | Cliente 3D | Vite + Three.js + TypeScript | Mismo, salvo review que diga lo contrario |
-| Cámara | Isométrica 3D | Reevaluar vs 3D tradicional |
+| Cámara | Isométrica 3D + 1ª persona | Mantener ambas |
 | Simulación | Módulo `sim/` **en el mismo proceso del cliente** | Extraer a Node autoritativo + WebSocket |
 | Persistencia | Memoria + opcional Mongo Atlas | Mongo (o reevaluar) para cuentas/inventarios/viajes |
 | Networking | Ninguno | WS autoritativo; regiones; shards cuando haya carga |
-| Mundo | Mini mapa plano local | Chunks + geo data + `WORLD_SCALE` |
+| Mundo | Terreno local infinito (tile que sigue al jugador, `WORLD_SCALE`, agua/pasto, altura) | Geo real (costas/DEM) + chunks más finos |
 
 Principios permanentes:
 
@@ -308,67 +308,38 @@ Instrucciones operativas para el agente al codear:
 
 ## 11. Roadmap por fases
 
-### Fase 0 — Prototipo local jugable (ÚNICA a implementar ahora)
+### Fase 0 — Prototipo local jugable — **HECHA**
 
-**Objetivo:** probar combate, locomoción y loot. Un jugador. Sin red de juego.
+Un jugador, sin red. Cubierto:
 
-**Alcance:**
+- Combate melee/ranged, IA, loot procedural, inventario/equipo, HUD (HP, energía, tooltips, brújula).
+- Cámaras iso + 1ª persona; `sim/` vs `render/` + `shared/`.
+- Ítems: espadas (ítem = hoja), hachas, arcos, ballestas, escudos, armaduras, cascos, botas, pantalones, guantes, cintos, clubs/impro, arrojadizas; rareza por ítem (`rarityGates`).
+- Sin anillos ni amuletos.
 
-- Mini mapa (orden decenas/centenas de metros), terreno simple.
-- 1 jugador controlable.
-- Movimiento (WASD) + cámara isométrica que sigue al jugador.
-- Varias IA (ej. 3–8): chase + attack simples.
-- Combate melee básico: cooldown, hitbox/reach según arma equipada.
-- Al morir, la IA dropea loot (al menos espadas procedurales).
-- Generador de espadas: `seed` → mesh + params (`bladeLength`, `weight`, etc.) → stats (`damage`, `reach`, `attackSpeed`) que **se sientan distintos**.
-- Inventario mínimo + equipar arma.
-- HUD: HP jugador, arma equipada, slots básicos.
-- Persistencia opcional a Mongo Atlas (inventario/seeds); si no hay red, el juego sigue en memoria.
-- Código organizado: `sim/` (estado, combate, IA, inventario) separado de `render/` (Three.js).
-
-**Fuera de Fase 0:**
-
-- PvP, WebSocket, cuentas reales, chunks planetarios, geo Earth, aviones/barcos, voz, amigos, trade P2P, banca, microservicios, cloud game server.
-
-**Criterio de éxito:**
-
-- Se siente bien moverse.
-- Pelear contra IA es legible.
-- Dos espadas distintas cambian el feel (alcance/velocidad/daño).
-- Loot se recoge y se equipa al instante.
-
-**Después de Fase 0:** review-gate explícito (todo `review-gate`) antes de tocar Fase 1+.
+**Sigue fuera (no es Fase 0):** PvP online, WebSocket, cuentas, aviones/barcos, voz, amigos, trade P2P, banca, cloud.
 
 ---
 
-### Anotación post–Fase 0 (Cursor notebook — no es el autor del plan)
+### Fase 1a — Offline / solo cliente — **EN CURSO**
 
-> **Origen de esta nota:** la escribió **Cursor en la notebook** del autor (sesión de playtest / iteración local), **no** el Cursor de escritorio que redactó este plan maestro (`mmo_planeta_fases` / documento original).
->
-> **Contexto (2026-11-18):** Fase 0 ya está implementada y el gametest inicial se considera aceptable. El autor **no cuenta aún con servidores ni capacidad de hostear** algo online; la parte de red de Fase 1 queda **muy adelante**.
->
-> **Desglose práctico de Fase 1** (sin borrar la spec original de abajo):
->
-> - **Fase 1a — offline / solo cliente:** engordar el prototipo local sin red: chunks/streaming en cliente, más familias de ítems con efecto gameplay, combate/feel, reglas de corpse/loot orientadas a PvP (aunque el PvP online llegue después). No requiere hostear nada.
-> - **Fase 1b — online local / autoritativo:** servidor Node + WS en localhost, 2+ clientes, persistencia Atlas, trade P2P, `sim/` en server. Puede hacerse en una sola máquina **sin** VPS; lo que sí queda bloqueado hoy es lo **siempre-on** (mundo compartido remoto, CCU, planeta persistente 24/7).
->
-> Hasta nuevo review, priorizar **1a**. **1b** y fases 2+ siguen siendo especificación futura, no backlog automático.
+Sin hostear. Ya está:
 
----
+- Streaming de terreno que sigue al jugador (sin borde de mapa), agua/pasto, altura pisable, `WORLD_SCALE`.
+- Familias de ítems de gameplay (más que el prototipo de espadas).
+- Brújula.
 
-### Fase 1 — Mundo en chunks, más ítems, base online local (PROVISIONAL)
+Pendiente 1a:
 
-Especificación futura (no codear hasta gate). Ver desglose **1a / 1b** en la anotación de Cursor notebook arriba.
+- Geo real (costas/DEM), no solo ruido a lon/lat.
+- Chunks más explícitos / más distancia.
+- Reglas de corpse/loot orientadas a PvP (aunque el PvP online llegue después).
 
-- Introducir división en chunks y streaming básico de una región mayor.
-- Más familias de ítems útiles: arcos, escudos, botas (move-speed), etc., siempre con efecto gameplay.
-- Reglas de corpse/loot orientadas a PvP (aunque el PvP llegue en sub-paso).
-- Primer servidor autoritativo en **localhost** (Node + WS): 2+ clientes locales.
-- Persistencia sólida en Mongo Atlas: cuenta, personaje, instancias de ítem (seed+params).
-- Trade P2P cercano (ventana de intercambio atómica) cuando haya 2 jugadores.
-- Mantener `sim/` como fuente de verdad movida al server.
+### Fase 1b — Online local — **BLOQUEADA** (no hay host)
 
-Criterio tentativo: dos clientes en la misma máquina pelean/lootean sin dupes.
+- Servidor Node + WS en localhost, 2+ clientes, Atlas, trade P2P, `sim/` en server.
+
+Criterio 1b: dos clientes en la misma máquina pelean/lootean sin dupes.
 
 ---
 
@@ -397,7 +368,7 @@ No física completa del vehículo en tránsito.
 
 ### Fase 4 — Planeta, densidad, economía extendida (PROVISIONAL)
 
-- Ingesta de datos geo (costas, elevación) proyectados con `WORLD_SCALE`.
+- Ingesta de datos geo **reales** (costas, elevación) proyectados con `WORLD_SCALE` (hoy hay placeholder procedural).
 - Más regiones; hotspots de encuentro; tuning de escala.
 - Procedural de vegetación/estructuras secundarias.
 - NPC vendors solo si P2P no liquida el mercado.
@@ -416,12 +387,11 @@ No física completa del vehículo en tránsito.
 
 ---
 
-## 12. Qué se escribe en el repo al ejecutar (aprobación del usuario)
+## 12. Qué ya está en el repo
 
-1. `docs/ARCHITECTURE.md` — copia fiel/condensada de **este** documento (sin borrar fases futuras).
-2. App local: estructura tipo `client/` (render+boot), `sim/` (juego), `shared/` (tipos de ítems/seeds), opcional helper de Mongo.
-3. **Solo código de Fase 0.**
-4. README mínimo: cómo `npm install` / `npm run dev` y variables si se usa Atlas.
+1. Este `docs/PLAN.md` (fuente de verdad).
+2. App Vite+TS: `src/sim`, `src/render`, `src/shared`; `npm run dev`.
+3. Fase 0 + avance 1a (terreno local, ítems, HUD). No hay servidor de juego.
 
 ## 13. Fuera de alcance hasta pedido explícito post-gate
 

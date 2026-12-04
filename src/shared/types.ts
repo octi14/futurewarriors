@@ -44,7 +44,8 @@ export type ThrowParams = {
     | "boleadora"
     | "molotov"
     | "tearGas"
-    | "bazooka";
+    | "bazooka"
+    | "frisbee";
   size: number;
   metalHue: number;
   rarity: Rarity;
@@ -60,6 +61,7 @@ export type ClubParams = {
     | "crowbar"
     | "nunchaku"
     | "scissors"
+    | "pruningShears"
     | "pan"
     | "cleaver"
     | "umbrella"
@@ -84,7 +86,18 @@ export type ClubParams = {
     | "anchor"
     | "cricket"
     | "morningstar"
-    | "whip";
+    | "whip"
+    | "flyswatter"
+    | "guitar"
+    | "cable"
+    | "aerosol"
+    | "torch"
+    | "ham"
+    | "plank"
+    | "plasticBottle"
+    | "plasticKnife"
+    | "insecticide"
+    | "nailbat";
   length: number;
   thickness: number;
   metalHue: number;
@@ -347,34 +360,6 @@ export type BeltParams = {
   rarity: Rarity;
 };
 
-/** Stats unificados: armas llenan combate; gear llena bonuses. */
-export type RingParams = {
-  seed: number;
-  style: "band" | "signet" | "gem" | "skull" | "braided";
-  gem:
-    | "none"
-    | "ruby"
-    | "sapphire"
-    | "emerald"
-    | "diamond"
-    | "topaz"
-    | "amethyst"
-    | "obsidian"
-    | "jade"
-    | "jet";
-  /** Tono del metal del aro (además de metalHue). */
-  metalKind: "silver" | "gold" | "platinum" | "bright";
-  metalHue: number;
-  rarity: Rarity;
-};
-
-export type AmuletParams = {
-  seed: number;
-  style: "pendant" | "relic" | "tooth" | "medallion" | "charm";
-  metalHue: number;
-  rarity: Rarity;
-};
-
 /** Un solo elemento por arma; gear no-arma puede sumar el mismo u otro. */
 export type ElementKind = "fire" | "ice" | "lightning" | "poison";
 
@@ -421,16 +406,13 @@ export type ItemStats = {
 
 export type EquipSlotId =
   | "helmet"
-  | "amulet"
   | "armor"
   | "weapon"
   | "offhand"
   | "gloves"
   | "belt"
   | "pants"
-  | "boots"
-  | "ring1"
-  | "ring2";
+  | "boots";
 
 export type Equipment = Record<EquipSlotId, ItemInstance | null>;
 
@@ -447,9 +429,7 @@ export type ItemKind =
   | "armor"
   | "pants"
   | "gloves"
-  | "belt"
-  | "ring"
-  | "amulet";
+  | "belt";
 
 export type ItemParams =
   | SwordParams
@@ -464,9 +444,7 @@ export type ItemParams =
   | ArmorParams
   | PantsParams
   | GlovesParams
-  | BeltParams
-  | RingParams
-  | AmuletParams;
+  | BeltParams;
 
 export type ItemInstance = {
   id: string;
@@ -569,7 +547,7 @@ export type CoinDrop = {
   age: number;
 };
 
-export type ProjectileVisual = "weapon" | "arrow" | "bolt";
+export type ProjectileVisual = "weapon" | "arrow" | "bolt" | "pebble";
 
 /** Proyectil en vuelo (arrojadiza / flecha / dardo). */
 export type Projectile = {
@@ -587,15 +565,18 @@ export type Projectile = {
   stun: number;
   visual: ProjectileVisual;
   sourceItem: ItemInstance | null;
+  boomerang?: boolean;
+  maxLife?: number;
 };
 
 export type CoreStatId = keyof CoreStats;
 
-export type ChargeKind = "none" | "thrust" | "arc" | "slam" | "punch" | "throw" | "shot";
+export type ChargeKind = "none" | "thrust" | "arc" | "slam" | "punch" | "throw" | "shot" | "open";
 
 /** Animación de combate del jugador (clips + poses procedurales). */
 export type CombatAnimKind =
   | "slash"
+  | "punch"
   | "throw"
   | "dualR"
   | "dualL"

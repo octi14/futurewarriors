@@ -2,7 +2,6 @@ import { rollElement, withElementStats } from "./elements";
 import { stampItem } from "./affixes";
 import { fillRarityAdj, pickRarity, rarityMult, rngFromSeed } from "./rng";
 import {
-  AMULET_RARITY,
   ARMOR_RARITY,
   AXE_RARITY,
   BELT_RARITY,
@@ -11,14 +10,15 @@ import {
   HELMET_RARITY,
   PANTS_RARITY,
   GLOVE_RARITY,
-  RING_RARITY,
   SHIELD_RARITY,
   THROW_RARITY,
   BOW_RARITY,
   CROSSBOW_RARITY,
   SWORD_RARITY,
   hasItemAt,
+  rarityLevel,
   resolveItem,
+  rollRarityInRange,
   styleAllowed,
   DAGGER_RARITY,
 } from "./rarityGates";
@@ -39,7 +39,6 @@ import {
   shieldVisual,
 } from "./presets";
 import type {
-  AmuletParams,
   ArmorParams,
   AxeParams,
   BeltParams,
@@ -53,7 +52,6 @@ import type {
   ItemStats,
   PantsParams,
   Rarity,
-  RingParams,
   ShieldParams,
   SwordParams,
   ThrowParams,
@@ -69,6 +67,12 @@ function pickName(
   if (rarity === "mythic") return table.mythic[Math.floor(r() * table.mythic.length)]!;
   const adj = table[rarity];
   return `${adj[Math.floor(r() * adj.length)]} ${nouns[0]}`;
+}
+
+/** Vel. de ataque de armas pesadas: −10%…−20% según tamaño, no por rareza. */
+function heavyAtkPct(size: number): number {
+  const t = Math.max(0, Math.min(1, (size - 0.75) / 1.15));
+  return Math.round((-10 - 10 * t) * 10) / 10;
 }
 
 const emptyCombat = (): Pick<ItemStats, "damage" | "reach" | "attackSpeed" | "windup"> => ({
@@ -269,7 +273,7 @@ export function createBootsItem(seed: number, rarityIn?: Rarity): ItemInstance |
       ...emptyCombat(),
       armor:
         style === "greaves" || style === "plate" ? Math.round((style === "greaves" ? 2 : 1.5) * m * 10) / 10 : 0,
-      moveSpeedMult: Math.round(speed * m * 100) / 100,
+      moveSpeedMult: Math.max(1, Math.round((speed + Math.max(0, m - 1) * 0.03) * 100) / 100),
       maxHpBonus: 0,
     },
     name: pickName(seed, rarity, bootAdj, nouns),
@@ -472,7 +476,7 @@ export function createHelmetItem(seed: number, rarityIn?: Rarity): ItemInstance 
     stats: {
       ...emptyCombat(),
       armor: Math.round((2 + params.dome * 10) * genre.cover * matMul * m * 10) / 10,
-      moveSpeedMult: genre.slow ? 0.96 : 1,
+      moveSpeedMult: genre.slow ? Math.max(0.9, 0.99 - rarityLevel(rarity) * 0.01) : 1,
       maxHpBonus: Math.round((8 + params.dome * 40) * m),
     },
     name: pickName(seed, rarity, helmAdj, nouns),
@@ -669,14 +673,12 @@ export function createArmorItem(seed: number, rarityIn?: Rarity): ItemInstance |
     stats: {
       ...emptyCombat(),
       armor: Math.round(armorBase * m * 10) / 10,
-      moveSpeedMult:
-        style === "plate" || style === "swat"
-          ? 0.9
-          : style === "scale"
-            ? 0.94
-            : style === "chain" || style === "vest"
-              ? 0.97
-              : 1,
+      moveSpeedMult: Math.max(
+        0.78,
+        1 -
+          (style === "plate" || style === "swat" ? 0.12 : style === "scale" ? 0.08 : style === "chain" || style === "vest" ? 0.05 : 0.02) *
+            (0.45 + 0.55 * (rarityLevel(rarity) / 8)),
+      ),
       maxHpBonus: Math.round((4 + params.bulk * 12) * m),
     },
     name: pickName(seed, rarity, armorAdj, nouns),
@@ -724,18 +726,8 @@ export function createPantsItem(seed: number, rarityIn?: Rarity): ItemInstance |
     waistRise: 1,
   };
   const m = rarityMult(rarity);
-  const armor =
-    style === "plated" || style === "armored"
-      ? 4
-      : style === "leather"
-        ? 2
-        : style === "cargo"
-          ? 1
-          : style === "football"
-            ? 0.7
-            : style === "jeans"
-              ? 0.8
-              : 0.5;
+  const lv = rarityLevel(rarity);
+  const armor = Math.round((0.12 + (lv - 1) * 0.55) * (style === "plated" || style === "armored" ? 1.35 : 1) * 10) / 10;
   const extraNouns: Partial<Record<PantsParams["style"], string[]>> = {
     shorts: ["Shorts", "Bermudas"],
     chaps: ["Chaparreras", "Polainas"],
@@ -766,15 +758,8 @@ export function createPantsItem(seed: number, rarityIn?: Rarity): ItemInstance |
     params,
     stats: {
       ...emptyCombat(),
-      armor: Math.round(armor * m * 10) / 10,
-      moveSpeedMult:
-        style === "plated" || style === "armored"
-          ? 0.95
-          : style === "jogger" || style === "football"
-            ? 1.05
-            : style === "cloth" || style === "jeans"
-              ? 1.02
-              : 1,
+      armor,
+      moveSpeedMult: Math.round((lv <= 3 ? 1.045 - (lv - 1) * 0.015 : 1 - (lv - 3) * 0.028) * 100) / 100,
       maxHpBonus: Math.round(params.length * 6 * m),
     },
     name: pickName(seed, rarity, pantsAdj, nouns),
@@ -923,7 +908,9 @@ export function createAxeItem(seed: number, small = false, twoHand?: boolean, ra
   const m = rarityMult(rarity);
   const dmg = (small ? 9 : 14) + params.headSize * (small ? 40 : 55) + params.haftLength * (small ? 6 : 10);
   const reach = 0.4 + params.haftLength * (small ? 0.7 : 0.85);
-  const spd = Math.max(0.55, (small ? 1.55 : 1.35) - params.headSize * (small ? 1.6 : 2.2));
+  const spd = small ? 1.45 : 1.12;
+  const heavyPct = small ? 0 : heavyAtkPct(params.headSize + params.haftLength);
+  const moveSlow = small ? 1 : Math.max(0.9, 1 - (params.headSize + params.haftLength) * 0.04);
   return stampItem({
     id: nextItemId(seed),
     kind: "axe",
@@ -935,9 +922,10 @@ export function createAxeItem(seed: number, small = false, twoHand?: boolean, ra
         damage: Math.round(dmg * m * 10) / 10,
         reach: Math.round(reach * 100) / 100,
         attackSpeed: Math.round(spd * 100) / 100,
+        attackSpeedPct: heavyPct || undefined,
         windup: Math.round((0.12 + params.headSize * (small ? 0.6 : 1)) * 100) / 100,
         armor: 0,
-        moveSpeedMult: 1,
+        moveSpeedMult: Math.round(moveSlow * 100) / 100,
         maxHpBonus: 0,
       },
       rollElement(r, rarity, true),
@@ -965,13 +953,14 @@ const clubAdj = fillRarityAdj(
   { legendary: ["Titánico", "Cataclísmico"], mythic: ["Primordial", "Absoluto"] },
 );
 
-const CLUB_NOUN: Record<ClubParams["subtype"], string> = {
+export const CLUB_NOUN: Record<ClubParams["subtype"], string> = {
   bat: "Bate",
   stick: "Palo",
   pipe: "Caño",
   crowbar: "Palanca",
   nunchaku: "Nunchaku",
   scissors: "Tijeras",
+  pruningShears: "Tijeras de podar",
   pan: "Sartén",
   cleaver: "Cuchilla de cocina",
   umbrella: "Paraguas",
@@ -997,6 +986,17 @@ const CLUB_NOUN: Record<ClubParams["subtype"], string> = {
   cricket: "Bate de cricket",
   morningstar: "Estrella del alba",
   whip: "Látigo",
+  flyswatter: "Matamoscas",
+  guitar: "Guitarra",
+  cable: "Cable",
+  aerosol: "Aerosol",
+  torch: "Soplete",
+  ham: "Pata de jamón",
+  plank: "Machimbre",
+  plasticBottle: "Botella de plástico",
+  plasticKnife: "Cuchillo de plástico",
+  insecticide: "Insecticida",
+  nailbat: "Palo con clavos",
 };
 
 const CLUB_SMALL = new Set<ClubParams["subtype"]>([
@@ -1006,35 +1006,76 @@ const CLUB_SMALL = new Set<ClubParams["subtype"]>([
   "wrench",
   "hammer",
   "cleaver",
+  "flyswatter",
+  "aerosol",
+  "plasticBottle",
+  "plasticKnife",
+  "insecticide",
 ]);
 
-export function createClubItem(seed: number, rarityIn?: Rarity): ItemInstance | null {
+export function createClubItem(
+  seed: number,
+  rarityIn?: Rarity,
+  force?: ClubParams["subtype"],
+): ItemInstance | null {
   const r = rngFromSeed(seed);
   const subtypes = Object.keys(CLUB_NOUN) as ClubParams["subtype"][];
-  const picked = resolveItem(r, subtypes, CLUB_RARITY, rarityIn);
-  if (!picked) return null;
-  const subtype = picked.item;
-  const rarity = picked.rarity;
+  let subtype: ClubParams["subtype"];
+  let rarity: Rarity;
+  if (force) {
+    subtype = force;
+    rarity = rarityIn ?? rollRarityInRange(r, CLUB_RARITY[force] ?? [1, 8]);
+  } else {
+    const picked = resolveItem(r, subtypes, CLUB_RARITY, rarityIn);
+    if (!picked) return null;
+    subtype = picked.item;
+    rarity = picked.rarity;
+  }
   const small = CLUB_SMALL.has(subtype);
-  const long = ["shovel", "rake", "golf", "anchor", "o2tank", "selfie", "whip", "morningstar", "pickaxe", "barreta", "umbrella", "skateboard"].includes(subtype);
+  const long = ["shovel", "rake", "golf", "anchor", "o2tank", "selfie", "whip", "morningstar", "pickaxe", "barreta", "umbrella", "skateboard", "guitar", "plank", "cable", "pruningShears"].includes(subtype);
   const params: ClubParams = {
     seed,
     subtype,
-    length: small ? 0.28 + r() * 0.18 : long ? 0.95 + r() * 0.4 : 0.7 + r() * 0.35,
+    length: subtype === "torch" ? 0.38 : subtype === "insecticide" ? 0.32 : subtype === "cricket" ? 1.2 + r() * 0.2 : small ? 0.28 + r() * 0.18 : long ? 0.95 + r() * 0.4 : 0.7 + r() * 0.35,
     thickness: subtype === "scissors" || subtype === "whip" || subtype === "chain" ? 0.02 + r() * 0.01 : 0.04 + r() * 0.03,
-    metalHue: r(),
+    metalHue:
+      subtype === "guitar"
+        ? 0.04
+        : subtype === "extinguisher" || subtype === "pan" || subtype === "bottle" || subtype === "skateboard" || subtype === "torch" || subtype === "insecticide"
+          ? 0.08
+          : r(),
     rarity,
   };
   const m = rarityMult(rarity);
   const dmgBase =
-    subtype === "scissors" || subtype === "bottle" || subtype === "selfie"
+    subtype === "scissors" || subtype === "bottle" || subtype === "selfie" || subtype === "flyswatter" || subtype === "aerosol" || subtype === "plasticBottle" || subtype === "plasticKnife" || subtype === "insecticide"
       ? 4
       : subtype === "gpu" || subtype === "anchor" || subtype === "morningstar"
         ? 16
-        : subtype === "pan" || subtype === "bat" || subtype === "cricket" || subtype === "shovel"
+        : subtype === "pan" || subtype === "bat" || subtype === "cricket" || subtype === "shovel" || subtype === "guitar" || subtype === "plank" || subtype === "ham" || subtype === "nailbat" || subtype === "pruningShears"
           ? 11
           : 9;
-  const spd = small ? 1.6 : long ? 0.95 : 1.15;
+  const spd = subtype === "flyswatter" || subtype === "aerosol" ? 1.85 : small ? 1.55 : 1.12;
+  const heavyPct = small || subtype === "whip" || subtype === "cable" || subtype === "flyswatter" || subtype === "aerosol" ? 0 : heavyAtkPct(params.length);
+  const moveSlow = small ? 1 : Math.max(0.9, 1 - params.length * 0.05);
+  const reach =
+    subtype === "aerosol"
+      ? 0.55
+      : subtype === "insecticide"
+        ? 0.85
+      : subtype === "torch"
+        ? 1.35
+        : subtype === "whip" || subtype === "cable"
+          ? 1.55 + params.length * 0.35
+          : 0.5 + params.length * 0.7;
+  const elem =
+    subtype === "aerosol"
+      ? { element: "poison" as const, elementDamage: 22 }
+      : subtype === "torch"
+        ? { element: "fire" as const, elementDamage: 24 }
+        : subtype === "insecticide"
+          ? { element: "poison" as const, elementDamage: 14 }
+        : rollElement(r, rarity, true);
   return stampItem(
     {
       id: nextItemId(seed),
@@ -1045,14 +1086,16 @@ export function createClubItem(seed: number, rarityIn?: Rarity): ItemInstance | 
       stats: withElementStats(
         {
           damage: Math.round((dmgBase + params.length * 8 + params.thickness * 30) * m * 10) / 10,
-          reach: Math.round((0.5 + params.length * 0.7) * 100) / 100,
+          reach: Math.round(reach * 100) / 100,
           attackSpeed: Math.round(spd * 100) / 100,
+          attackSpeedPct: heavyPct || undefined,
+          woundChance: subtype === "scissors" || subtype === "pruningShears" ? 0.72 : undefined,
           windup: Math.round((small ? 0.07 : 0.12 + params.length * 0.05) * 100) / 100,
           armor: 0,
-          moveSpeedMult: 1,
+          moveSpeedMult: Math.round(moveSlow * 100) / 100,
           maxHpBonus: 0,
         },
-        rollElement(r, rarity, true),
+        elem,
       ),
       name: pickName(seed, rarity, clubAdj, [CLUB_NOUN[subtype]]),
       gridW: subtype === "skateboard" || subtype === "gpu" ? 2 : 1,
@@ -1079,7 +1122,11 @@ export function isDualWieldable(item: ItemInstance): boolean {
   return false;
 }
 
-export function createThrowItem(seed: number, rarityIn?: Rarity): ItemInstance | null {
+export function createThrowItem(
+  seed: number,
+  rarityIn?: Rarity,
+  force?: ThrowParams["subtype"],
+): ItemInstance | null {
   const r = rngFromSeed(seed);
   const subtypes: ThrowParams["subtype"][] = [
     "throwingAxe",
@@ -1091,11 +1138,19 @@ export function createThrowItem(seed: number, rarityIn?: Rarity): ItemInstance |
     "molotov",
     "tearGas",
     "bazooka",
+    "frisbee",
   ];
-  const picked = resolveItem(r, subtypes, THROW_RARITY, rarityIn);
-  if (!picked) return null;
-  const subtype = picked.item;
-  const rarity = picked.rarity;
+  let subtype: ThrowParams["subtype"];
+  let rarity: Rarity;
+  if (force) {
+    subtype = force;
+    rarity = rarityIn ?? rollRarityInRange(r, THROW_RARITY[force] ?? [1, 8]);
+  } else {
+    const picked = resolveItem(r, subtypes, THROW_RARITY, rarityIn);
+    if (!picked) return null;
+    subtype = picked.item;
+    rarity = picked.rarity;
+  }
   const params: ThrowParams = {
     seed,
     subtype,
@@ -1166,6 +1221,13 @@ export function createThrowItem(seed: number, rarityIn?: Rarity): ItemInstance |
     gridW = 2;
     gridH = 4;
     nouns = ["Bazuca", "Lanzacohetes"];
+  } else if (subtype === "frisbee") {
+    damage = (3 + params.size * 4) * m;
+    reach = 7 + params.size;
+    attackSpeed = 1.5;
+    gridW = 1;
+    gridH = 1;
+    nouns = ["Frisbee"];
   } else {
     damage = (10 + params.size * 16) * m;
     reach = 9 + params.size * 2;
@@ -1180,7 +1242,7 @@ export function createThrowItem(seed: number, rarityIn?: Rarity): ItemInstance |
     equipSlot: "weapon",
     seed,
     params,
-    stats: withElementStats(
+    stats:     withElementStats(
       {
         damage: Math.round(damage * 10) / 10,
         reach: Math.round(reach * 100) / 100,
@@ -1190,7 +1252,7 @@ export function createThrowItem(seed: number, rarityIn?: Rarity): ItemInstance |
         moveSpeedMult: 1,
         maxHpBonus: 0,
       },
-      rollElement(r, rarity, true),
+      subtype === "molotov" ? { element: "fire" as const, elementDamage: 26 } : rollElement(r, rarity, true),
     ),
     name: pickName(seed, rarity, throwAdj, nouns),
     gridW,
@@ -1282,116 +1344,6 @@ export function createCrossbowItem(seed: number, rarityIn?: Rarity): ItemInstanc
   }, r);
 }
 
-const ringAdj = fillRarityAdj(
-  ["Simple", "Opaco", "Gastado"],
-  ["Pulido", "Fino", "Grabado"],
-  ["Rúnico", "Noble", "Sellado"],
-  ["Ancestral", "Estelar", "Maldito"],
-  { legendary: ["Estelar", "Eterno", "Arcano"], mythic: ["Primordial", "Cósmico", "Absoluto"] },
-);
-
-export function createRingItem(seed: number, rarityIn?: Rarity): ItemInstance | null {
-  const r = rngFromSeed(seed);
-  const styles: RingParams["style"][] = ["band", "signet", "gem", "skull", "braided"];
-  const picked = resolveItem(r, styles, RING_RARITY, rarityIn);
-  if (!picked) return null;
-  const style = picked.item;
-  const rarity = picked.rarity;
-  const gems: RingParams["gem"][] = [
-    "none",
-    "ruby",
-    "sapphire",
-    "emerald",
-    "diamond",
-    "topaz",
-    "amethyst",
-    "obsidian",
-    "jade",
-    "jet",
-  ];
-  const metals: RingParams["metalKind"][] = ["silver", "gold", "platinum", "bright"];
-  const gem =
-    style === "gem" || style === "signet"
-      ? gems[1 + Math.floor(r() * (gems.length - 1))]!
-      : r() < 0.3
-        ? gems[1 + Math.floor(r() * (gems.length - 1))]!
-        : "none";
-  const metalKind = metals[Math.floor(r() * metals.length)]!;
-  const params: RingParams = { seed, style, gem, metalKind, metalHue: r(), rarity };
-  const m = rarityMult(rarity);
-  const nouns =
-    style === "signet"
-      ? ["Sello", "Anillo de sello"]
-      : style === "skull"
-        ? ["Anillo calavera", "Sortija de hueso"]
-        : style === "braided"
-          ? ["Anillo trenzado", "Sortija de lazo"]
-          : style === "gem"
-            ? ["Anillo de gema", "Sortija"]
-            : ["Anillo", "Banda", "Aro"];
-  return stampItem({
-    id: nextItemId(seed),
-    kind: "ring",
-    equipSlot: "ring1",
-    seed,
-    params,
-    stats: withElementStats(
-      {
-        ...emptyCombat(),
-        damage: style === "skull" ? Math.round(0.4 * m * 10) / 10 : 0,
-        armor: style === "band" || style === "braided" ? Math.round(0.4 * m * 10) / 10 : 0,
-        attackSpeed: 0,
-        moveSpeedMult: 1,
-        maxHpBonus: gem === "none" ? Math.round(4 * m) : Math.round(10 * m),
-      },
-      rollElement(r, rarity, false),
-    ),
-    name: pickName(seed, rarity, ringAdj, nouns),
-    gridW: 1,
-    gridH: 1,
-  }, r);
-}
-
-export function createAmuletItem(seed: number, rarityIn?: Rarity): ItemInstance | null {
-  const r = rngFromSeed(seed);
-  const styles: AmuletParams["style"][] = ["pendant", "relic", "tooth", "medallion", "charm"];
-  const picked = resolveItem(r, styles, AMULET_RARITY, rarityIn);
-  if (!picked) return null;
-  const style = picked.item;
-  const rarity = picked.rarity;
-  const params: AmuletParams = { seed, style, metalHue: r(), rarity };
-  const m = rarityMult(rarity);
-  const nouns =
-    style === "relic"
-      ? ["Reliquia", "Amuleto sagrado"]
-      : style === "tooth"
-        ? ["Colmillo", "Diente de bestia"]
-        : style === "medallion"
-          ? ["Medallón", "Medalla"]
-          : style === "charm"
-            ? ["Dije", "Talismán"]
-            : ["Amuleto", "Colgante", "Pendiente"];
-  return stampItem({
-    id: nextItemId(seed),
-    kind: "amulet",
-    equipSlot: "amulet",
-    seed,
-    params,
-    stats: withElementStats(
-      {
-        ...emptyCombat(),
-        armor: style === "medallion" ? Math.round(0.6 * m * 10) / 10 : 0,
-        moveSpeedMult: 1,
-        maxHpBonus: Math.round((12 + (style === "relic" ? 10 : 0)) * m),
-      },
-      rollElement(r, rarity, false),
-    ),
-    name: pickName(seed, rarity, ringAdj, nouns),
-    gridW: 1,
-    gridH: 1,
-  }, r);
-}
-
 function tryEasterEggLoot(): ItemInstance | null {
   const n = Math.random();
   let acc = 0;
@@ -1443,7 +1395,7 @@ export function createRandomLootItem(): ItemInstance {
   add(0.05, hasItemAt(rarity, ["bearded", "broad", "double"], AXE_RARITY), () => createAxeItem(seed, false, undefined, rarity));
   add(0.06, hasItemAt(rarity, ["bearded", "broad"], AXE_RARITY), () => createSmallAxeItem(seed, rarity));
   add(0.08, hasItemAt(rarity, Object.keys(CLUB_NOUN) as ClubParams["subtype"][], CLUB_RARITY), () => createClubItem(seed, rarity));
-  add(0.08, hasItemAt(rarity, ["throwingAxe", "throwingDagger", "shuriken", "javelin", "slingshot", "boleadora", "molotov", "tearGas", "bazooka"], THROW_RARITY), () => createThrowItem(seed, rarity));
+  add(0.08, hasItemAt(rarity, ["throwingAxe", "throwingDagger", "shuriken", "javelin", "slingshot", "boleadora", "molotov", "tearGas", "bazooka", "frisbee"], THROW_RARITY), () => createThrowItem(seed, rarity));
   add(0.05, hasItemAt(rarity, ["bow"], BOW_RARITY), () => createBowItem(seed, rarity));
   add(0.05, hasItemAt(rarity, ["crossbow"], CROSSBOW_RARITY), () => createCrossbowItem(seed, rarity));
   add(0.08, hasItemAt(rarity, Object.keys(ARMOR_VISUAL) as ArmorParams["style"][], ARMOR_RARITY), () => createArmorItem(seed, rarity));
@@ -1453,8 +1405,6 @@ export function createRandomLootItem(): ItemInstance {
   add(0.06, hasItemAt(rarity, Object.keys(SHIELD_VISUAL) as ShieldParams["shape"][], SHIELD_RARITY), () => createShieldItem(seed, rarity));
   add(0.04, hasItemAt(rarity, Object.keys(GLOVE_VISUAL) as GlovesParams["style"][], GLOVE_RARITY), () => createGlovesItem(seed, rarity));
   add(0.04, hasItemAt(rarity, Object.keys(BELT_VISUAL) as BeltParams["style"][], BELT_RARITY), () => createBeltItem(seed, rarity));
-  add(0.03, hasItemAt(rarity, ["band", "signet", "gem", "skull", "braided"], RING_RARITY), () => createRingItem(seed, rarity));
-  add(0.03, hasItemAt(rarity, ["pendant", "relic", "tooth", "medallion", "charm"], AMULET_RARITY), () => createAmuletItem(seed, rarity));
   let sum = 0;
   for (const o of options) sum += o.w;
   if (sum <= 0) return createBootsItem(seed)!;

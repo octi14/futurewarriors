@@ -13,7 +13,7 @@
         font-family: Georgia, "Palatino Linotype", serif; color: #e8dcc4;
         background: rgba(22,16,10,.88); border: 1px solid rgba(160,120,70,.45);
         padding: 12px 14px; border-radius: 4px; font-size: 13px; line-height: 1.45;
-        width: min(300px, calc(100vw - 24px));
+        width: min(340px, calc(100vw - 24px));
         max-height: calc(100vh - 24px);
         overflow: auto;
       }
@@ -24,6 +24,8 @@
       }
       #ui button:hover { background: #3a2c1c; }
       #ui button.on { border-color: #c4a574; background: #3d2e1c; }
+      #ui button.ok { background: #1c3a22; color: #c8e8c4; border-color: rgba(70,160,80,.55); }
+      #ui button.ok:hover { background: #24502c; }
       #ui button.clear { border-color: rgba(180,80,60,.45); color: #e8b0a0; }
       #ui .row { margin-top: 8px; }
       #ui .lbl { opacity: .7; font-size: 11px; margin-bottom: 2px; }
@@ -39,25 +41,33 @@
       <div class="row">
         <button type="button" id="btn-walk">Caminar: OFF</button>
         <button type="button" id="btn-slash">Espadazo</button>
+        <button type="button" id="btn-punch">Piña</button>
         <button type="button" id="btn-twohand">2 manos</button>
         <button type="button" id="btn-spin">Auto-rotar: OFF</button>
       </div>
       <label><input type="checkbox" id="chk-wire" /> Wireframe</label>
+      <div class="sep"></div>
+      <div class="lbl">Animaciones (Namekusei)</div>
+      <div class="row">
+        <button type="button" id="btn-anim-ed">Editor (F3)</button>
+      </div>
 
       <div class="sep"></div>
-      <div class="lbl">Arma (🎲 = nuevo random)</div>
-      <div class="row" id="gear-weapon">
-        <button type="button" data-kind="sword">Espada</button>
-        <button type="button" data-kind="sword2h">Espada 2H</button>
-        <button type="button" data-kind="dagger">Daga</button>
-        <button type="button" data-kind="axe">Hacha</button>
-        <button type="button" data-kind="axe2h">Hacha 2H</button>
-        <button type="button" data-kind="smallAxe">H.chica</button>
-        <button type="button" data-kind="bow">Arco</button>
-        <button type="button" data-kind="crossbow">Ballesta</button>
-        <button type="button" data-kind="throw">Arrojable</button>
-        <button type="button" class="clear" data-clear="weapon">✕</button>
+      <div class="lbl">Armas (click = equipar esa forma)</div>
+      <div class="row" id="weapon-catalog"></div>
+      <div class="row">
+        <button type="button" class="clear" data-clear="weapon">✕ arma</button>
       </div>
+      <div class="lbl">Empuñadura (TEMP — por arma; bakear a equipAttach)</div>
+      <div id="grip-id" class="lbl" style="opacity:.75">—</div>
+      <label>x <input type="range" id="grip-x" min="-2" max="2" step="0.005" value="-0.4" style="width:90%" /></label>
+      <label>y <input type="range" id="grip-y" min="-1" max="1" step="0.005" value="0.4" style="width:90%" /></label>
+      <label>z <input type="range" id="grip-z" min="-1" max="1" step="0.005" value="-0.115" style="width:90%" /></label>
+      <label>rx <input type="range" id="grip-rx" min="-3.15" max="3.15" step="0.01" value="0" style="width:90%" /></label>
+      <label>ry <input type="range" id="grip-ry" min="-5.15" max="5.15" step="0.01" value="-1.57" style="width:90%" /></label>
+      <label>rz <input type="range" id="grip-rz" min="-3.15" max="3.15" step="0.01" value="0" style="width:90%" /></label>
+      <label>s <input type="range" id="grip-s" min="0.3" max="8" step="0.01" value="1.15" style="width:90%" /></label>
+      <div id="grip-readout" class="lbl" style="word-break:break-all;opacity:.85"></div>
       <div class="lbl">Offhand</div>
       <div class="row" id="gear-offhand">
         <button type="button" data-kind="shield">Escudo</button>

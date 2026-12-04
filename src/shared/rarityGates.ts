@@ -1,5 +1,4 @@
 import type {
-  AmuletParams,
   ArmorParams,
   AxeParams,
   BeltParams,
@@ -8,7 +7,6 @@ import type {
   GlovesParams,
   HelmetParams,
   PantsParams,
-  RingParams,
   ShieldParams,
   SwordParams,
   ThrowParams,
@@ -80,7 +78,7 @@ export const ARMOR_RARITY: Partial<Record<ArmorParams["style"], RarityRange>> = 
 };
 
 /** La daga es un ítem propio, no una espada corta. */
-export const DAGGER_RARITY: RarityRange = [2, 5];
+export const DAGGER_RARITY: RarityRange = [3, 5];
 
 /** Espadas: cada hoja es un ítem (recta, cimitarra, florete, mandoble, katana, sable). */
 export const SWORD_RARITY: Partial<Record<SwordParams["bladeType"], RarityRange>> = {
@@ -116,6 +114,7 @@ export const CLUB_RARITY: Partial<Record<ClubParams["subtype"], RarityRange>> = 
   pan: [1, 2], // sartén
   pipe: [2, 4], // caño
   scissors: [1, 2], // tijera
+  pruningShears: [2, 5], // tijeras de podar
   crowbar: [3, 4], // palanca
   nunchaku: [4, 6], // nunchaku
   cleaver: [2, 5], // cuchilla de cocina
@@ -142,6 +141,17 @@ export const CLUB_RARITY: Partial<Record<ClubParams["subtype"], RarityRange>> = 
   cricket: [2, 5], // bate de cricket
   morningstar: [5, 8], // estrella del alba
   whip: [5, 8], // látigo
+  flyswatter: [1, 3], // matamoscas
+  guitar: [2, 5], // guitarra
+  cable: [2, 5], // cable
+  aerosol: [2, 5], // aerosol
+  torch: [4, 6], // soplete
+  ham: [1, 4], // pata de jamón
+  plank: [1, 4], // machimbre
+  plasticBottle: [1, 2], // botella de plástico
+  plasticKnife: [1, 2], // cuchillo de plástico
+  insecticide: [1, 3], // insecticida
+  nailbat: [2, 4], // palo con clavos
 };
 
 /** Arrojadizas: honda y daga abajo; bazooka solo legendary. */
@@ -155,6 +165,7 @@ export const THROW_RARITY: Partial<Record<ThrowParams["subtype"], RarityRange>> 
   molotov: [2, 3], // molotov
   tearGas: [3, 4], // gas lacrimógeno
   bazooka: [8, 8], // bazooka
+  frisbee: [1, 2], // frisbee
 };
 
 /** Escudos: tapa / postigo abajo; torre y pavés arriba. */
@@ -273,24 +284,6 @@ export const BELT_RARITY: Partial<Record<BeltParams["style"], RarityRange>> = {
   utility: [4, 7], // táctico
   chainbelt: [5, 8], // cadena
   plated: [6, 8], // placas
-};
-
-/** Anillos. */
-export const RING_RARITY: Partial<Record<RingParams["style"], RarityRange>> = {
-  band: [1, 5], // banda
-  braided: [2, 6], // trenzado
-  signet: [4, 7], // sello
-  gem: [5, 8], // gema
-  skull: [6, 8], // calavera
-};
-
-/** Amuletos. */
-export const AMULET_RARITY: Partial<Record<AmuletParams["style"], RarityRange>> = {
-  charm: [1, 4], // dije
-  pendant: [2, 6], // colgante
-  tooth: [3, 7], // colmillo
-  medallion: [4, 8], // medallón
-  relic: [6, 8], // reliquia
 };
 
 /**

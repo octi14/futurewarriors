@@ -3,6 +3,7 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
 import { clone as cloneSkinned } from "three/examples/jsm/utils/SkeletonUtils.js";
 import type { GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { evalClip, getAnimClips, pickSavedClip, poseToOverlay } from "../animEditor";
 import type { CombatAnimKind } from "../shared/types";
 import type { AiBodyHandle } from "./aiBody";
 
@@ -26,6 +27,8 @@ export type HeroHandle = {
   setHurt: (hurt: boolean) => void;
   /** Oculta la cabeza (y el casco) para no ver el interior en primera persona. */
   setFps: (on: boolean) => void;
+  /** Posición mundial aprox. de los ojos (ancla FPS). */
+  getEyeWorld: (out: THREE.Vector3) => THREE.Vector3;
   update: (
     dt: number,
     walkPhase: number,
@@ -35,6 +38,9 @@ export type HeroHandle = {
     stance?: CombatAnimKind | "idle" | "onehand",
     activelyBlocking?: boolean,
     locoScale?: number,
+    locFwd?: number,
+    locStrafe?: number,
+    airborne?: boolean,
   ) => void;
   /**
    * Animación de combate.
@@ -44,6 +50,18 @@ export type HeroHandle = {
   applyCombat: (u: number, anim: CombatAnimKind, blocking?: boolean, variant?: number) => void;
   /** @deprecated usar applyCombat */
   applySlash: (u: number, variant?: number) => void;
+  /** Deltas Euler sobre rest (preview / bake). null = apagar. */
+  setPoseOverlay: (deltas: Record<string, { x: number; y: number; z: number }> | null) => void;
+  /** Preview editor: clip GLB + overlay Euler aditivo. */
+  tickEditor: (
+    clip: string,
+    u: number,
+    overlay: Record<string, { x: number; y: number; z: number }> | null,
+    dt: number,
+    playing: boolean,
+    twohand?: boolean,
+  ) => void;
+  sampleClipPose: (clip: string, u: number, twohand?: boolean) => Record<string, [number, number, number]>;
 };
 
 function findObj(root: THREE.Object3D, names: string[]): THREE.Object3D | null {
@@ -60,6 +78,7 @@ function findObj(root: THREE.Object3D, names: string[]): THREE.Object3D | null {
  * Procedural/metaballs no dan anatomía creíble; hace falta un mesh real.
  */
 let humanGltf: Promise<GLTF> | null = null;
+let punchGltf: Promise<GLTF> | null = null;
 function loadHuman(): Promise<GLTF> {
   if (!humanGltf) {
     const loader = new GLTFLoader();
@@ -67,6 +86,14 @@ function loadHuman(): Promise<GLTF> {
     humanGltf = loader.loadAsync("/models/HumanMale.glb");
   }
   return humanGltf;
+}
+function loadPunchGltf(): Promise<GLTF> {
+  if (!punchGltf) {
+    const loader = new GLTFLoader();
+    loader.setMeshoptDecoder(MeshoptDecoder);
+    punchGltf = loader.loadAsync("/models/anims/punch.glb");
+  }
+  return punchGltf;
 }
 
 /** Misma malla y piel que el jugador. Llamar después de createHero. */
@@ -118,13 +145,13 @@ let styledHuman: THREE.Object3D | null = null;
 let humanClips: THREE.AnimationClip[] = [];
 
 export async function createHero(): Promise<HeroHandle> {
-  const gltf = await loadHuman();
+  const [gltf] = await Promise.all([loadHuman(), loadPunchGltf()]);
   humanClips = gltf.animations;
-  const model = gltf.scene;
+  const proto = gltf.scene;
 
   // Piel clara + ropa bakeada (Shirt/Pants) al mismo tono → se ve “sin ropa”
   const skinTone = new THREE.Color(0xf2d4b8);
-  model.traverse((o) => {
+  proto.traverse((o) => {
     if (o instanceof THREE.Mesh) {
       o.castShadow = true;
       o.receiveShadow = true;
@@ -144,17 +171,17 @@ export async function createHero(): Promise<HeroHandle> {
     }
   });
 
-  const box = new THREE.Box3().setFromObject(model);
+  const box = new THREE.Box3().setFromObject(proto);
   const size = new THREE.Vector3();
   box.getSize(size);
-  if (size.y > 0.01) model.scale.setScalar(1.78 / size.y);
-  box.setFromObject(model);
-  model.position.y = -box.min.y;
-  styledHuman = model;
+  if (size.y > 0.01) proto.scale.setScalar(1.05 / size.y);
+  box.setFromObject(proto);
+  proto.position.y = -box.min.y;
+  styledHuman = proto;
+  const model = cloneSkinned(proto);
 
   const root = new THREE.Group();
   root.add(model);
-
   const bodySkins: THREE.SkinnedMesh[] = [];
   model.traverse((o) => {
     if (o instanceof THREE.SkinnedMesh) bodySkins.push(o);
@@ -178,6 +205,12 @@ export async function createHero(): Promise<HeroHandle> {
   function setFps(on: boolean): void {
     fpsView = on;
     if (canHideHead) headBone.scale.setScalar(on ? 0.001 : 1);
+  }
+  function getEyeWorld(out: THREE.Vector3): THREE.Vector3 {
+    headBone.updateWorldMatrix(true, false);
+    headBone.getWorldPosition(out);
+    out.y += 0.1;
+    return out;
   }
   // OJO: traverse encuentra Body antes que Torso — pedir Torso solo
   const torsoBone = findObj(model, ["Torso"]) ?? findObj(model, ["Abdomen"]) ?? model;
@@ -314,19 +347,26 @@ export async function createHero(): Promise<HeroHandle> {
   const run = mk("Man_Run", "Man_Walk");
   const slashA = mk("Man_SwordSlash");
   const slashB = mk("Man_Punch", "Man_SwordSlash");
-  const slashC = mk("Man_SwordSlash"); // mismo clip, scrub invertido en applySlash
+  const slashC = mk("Man_SwordSlash");
+  const jump = mk("Man_Jump");
+  const punch = mk("Man_Punch");
 
   for (const a of [idle, walk, run]) {
     a.setLoop(THREE.LoopRepeat, Infinity);
     a.play();
   }
+  jump.setLoop(THREE.LoopOnce, 1);
+  jump.clampWhenFinished = true;
+  jump.play();
   idle.weight = 1;
   walk.weight = 0;
   run.weight = 0;
-  for (const s of [slashA, slashB, slashC]) {
+  jump.weight = 0;
+  for (const s of [slashA, slashB, slashC, punch]) {
     s.weight = 0;
     s.clampWhenFinished = true;
     s.setLoop(THREE.LoopOnce, 1);
+    s.play();
   }
   mixer.update(1 / 30);
 
@@ -337,6 +377,120 @@ export async function createHero(): Promise<HeroHandle> {
     lR: lowerArmR ? lowerArmR.rotation.clone() : new THREE.Euler(),
     lL: lowerArmL ? lowerArmL.rotation.clone() : new THREE.Euler(),
   };
+  const poseBoneNames = [
+    "Hips",
+    "Abdomen",
+    "Torso",
+    "Neck",
+    "ShoulderR",
+    "UpperArmR",
+    "LowerArmR",
+    "PalmR",
+    "ShoulderL",
+    "UpperArmL",
+    "LowerArmL",
+    "PalmL",
+    "UpperLegR",
+    "LowerLegR",
+    "FootR",
+    "UpperLegL",
+    "LowerLegL",
+    "FootL",
+  ];
+  const poseObjs = new Map<string, THREE.Object3D>();
+  const poseRestQ = new Map<string, THREE.Quaternion>();
+  const _ovE = new THREE.Euler();
+  const _ovQ = new THREE.Quaternion();
+  for (const n of poseBoneNames) {
+    const o = findObj(model, [n]);
+    if (!o) continue;
+    poseObjs.set(n, o);
+    poseRestQ.set(n, o.quaternion.clone());
+  }
+  for (const skin of bodySkins) {
+    for (const b of skin.skeleton.bones) {
+      if (!poseBoneNames.includes(b.name)) continue;
+      poseObjs.set(b.name, b);
+      poseRestQ.set(b.name, b.quaternion.clone());
+    }
+  }
+  let poseOverlay: Record<string, { x: number; y: number; z: number }> | null = null;
+  function setPoseOverlay(deltas: Record<string, { x: number; y: number; z: number }> | null): void {
+    poseOverlay = deltas;
+  }
+  function applyPoseOverlay(): void {
+    if (!poseOverlay) return;
+    for (const [n, d] of Object.entries(poseOverlay)) {
+      const o = poseObjs.get(n);
+      const r = poseRestQ.get(n);
+      if (!o || !r) continue;
+      _ovE.set(d.x, d.y, d.z, "XYZ");
+      _ovQ.setFromEuler(_ovE);
+      o.quaternion.copy(r).multiply(_ovQ);
+    }
+  }
+
+  function runEditorClip(clip: string, u: number, twohand: boolean): void {
+    const uu = Math.min(0.999, Math.max(0, u));
+    idle.weight = 0;
+    walk.weight = 0;
+    run.weight = 0;
+    jump.weight = 0;
+    punch.weight = 0;
+    for (const s of slashVariants) s.weight = 0;
+    if (clip === "slash" || clip === "twohand") {
+      scrubClip(slashA, uu, false);
+      mixer.update(0);
+      if (twohand || clip === "twohand") applyTwoHandCarry();
+    } else if (clip === "punch") {
+      scrubClip(punch, uu, false);
+      mixer.update(0);
+    } else {
+      const act = clip === "run" ? run : clip === "jump" ? jump : clip === "walk" ? walk : idle;
+      act.enabled = true;
+      act.weight = 1;
+      const dur = Math.max(0.001, act.getClip().duration);
+      act.time = uu * dur;
+      act.paused = true;
+      mixer.update(0);
+      if (twohand) applyTwoHandCarry();
+      else resetHandGrip();
+    }
+  }
+
+  function sampleClipPose(clip: string, u: number, twohand = false): Record<string, [number, number, number]> {
+    runEditorClip(clip, u, twohand);
+    const out: Record<string, [number, number, number]> = {};
+    const wrap = (a: number) => {
+      const t = Math.PI * 2;
+      return ((((a + Math.PI) % t) + t) % t) - Math.PI;
+    };
+    for (const n of poseBoneNames) {
+      const o = poseObjs.get(n);
+      const r = poseRestQ.get(n);
+      if (!o || !r) {
+        out[n] = [0, 0, 0];
+        continue;
+      }
+      _ovQ.copy(r).invert().multiply(o.quaternion);
+      _ovE.setFromQuaternion(_ovQ, "XYZ");
+      out[n] = [wrap(_ovE.x), wrap(_ovE.y), wrap(_ovE.z)];
+    }
+    return out;
+  }
+
+  function tickEditor(
+    clip: string,
+    u: number,
+    overlay: Record<string, { x: number; y: number; z: number }> | null,
+    _dt: number,
+    _playing: boolean,
+    twohand = false,
+  ): void {
+    runEditorClip(clip, u, twohand);
+    poseOverlay = overlay;
+    applyPoseOverlay();
+  }
 
   const slashVariants = [slashA, slashB, slashC];
   let activeSlash = slashA;
@@ -350,21 +504,20 @@ export async function createHero(): Promise<HeroHandle> {
     handGrip.rotation.set(handGripRest.rx, handGripRest.ry, handGripRest.rz);
   }
 
-  /** Progreso de hoja: wind-up más largo → corte → follow-through. */
-  function bladeProgress(u: number): number {
-    const x = Math.min(1, Math.max(0, u));
-    if (x < 0.28) {
-      const t = x / 0.28;
-      return t * t * 0.18;
+  /** Aerosol / soplete: antebrazo al frente, lata en vertical. */
+  function applySprayCarry(): void {
+    if (!upperArmR) return;
+    relaxLeftArm();
+    upperArmR.rotation.x = armRest.uR.x - 0.38;
+    upperArmR.rotation.y = armRest.uR.y + 0.28;
+    upperArmR.rotation.z = armRest.uR.z + 0.08;
+    if (lowerArmR) {
+      lowerArmR.rotation.x = armRest.lR.x - 0.55;
+      lowerArmR.rotation.y = armRest.lR.y;
+      lowerArmR.rotation.z = armRest.lR.z;
     }
-    if (x < 0.58) {
-      const t = (x - 0.28) / 0.3;
-      const e = 1 - Math.pow(1 - t, 2.2);
-      return 0.18 + e * 0.62;
-    }
-    const t = (x - 0.58) / 0.42;
-    const e = t * t * (3 - 2 * t);
-    return 0.8 + e * 0.2;
+    handGrip.position.set(handGripRest.px, handGripRest.py, handGripRest.pz);
+    handGrip.rotation.set(handGripRest.rx, handGripRest.ry, handGripRest.rz);
   }
 
   const _ikTarget = new THREE.Vector3();
@@ -437,10 +590,12 @@ export async function createHero(): Promise<HeroHandle> {
     idle,
     walk,
     run,
+    jump,
     slash: slashA,
     slashA,
     slashB,
     slashC,
+    punch,
   };
   const mats: THREE.MeshStandardMaterial[] = [];
   model.traverse((o) => {
@@ -458,9 +613,8 @@ export async function createHero(): Promise<HeroHandle> {
   }
 
   function scrubClip(action: THREE.AnimationAction, u: number, reverse = false): void {
-    for (const s of slashVariants) {
-      if (s !== action) s.weight = 0;
-    }
+    punch.weight = action === punch ? 1 : 0;
+    for (const s of slashVariants) s.weight = s === action ? 1 : 0;
     activeSlash = action;
     activeSlash.enabled = true;
     activeSlash.paused = true;
@@ -468,6 +622,7 @@ export async function createHero(): Promise<HeroHandle> {
     idle.weight = 0;
     walk.weight = 0;
     run.weight = 0;
+    jump.weight = 0;
     const dur = Math.max(0.01, activeSlash.getClip().duration);
     const t = reverse ? 1 - Math.min(0.999, u) : Math.min(0.999, u);
     activeSlash.time = t * dur;
@@ -495,6 +650,11 @@ export async function createHero(): Promise<HeroHandle> {
     if (!upperArmR || !upperArmL) return;
     const pulse = Math.sin(Math.min(1, u) * Math.PI);
 
+    if (anim === "punch") {
+      closeFists(true);
+      return;
+    }
+
     if (blocking || anim === "block") {
       // Solo brazos: piernas siguen del mixer (walk/idle)
       const hard = blocking;
@@ -511,7 +671,8 @@ export async function createHero(): Promise<HeroHandle> {
 
     if (anim === "onehand") {
       relaxLeftArm();
-      resetHandGrip();
+      if (handGrip.children[0]?.userData.sprayHold) applySprayCarry();
+      else resetHandGrip();
       return;
     }
 
@@ -521,7 +682,6 @@ export async function createHero(): Promise<HeroHandle> {
     }
 
     if (anim === "twohand") {
-      // Swing a 2H; la guarda idle usa applyTwoHandCarry
       applySwordArc(u, "twohand", lastVariant);
       return;
     }
@@ -577,15 +737,26 @@ export async function createHero(): Promise<HeroHandle> {
     }
   }
 
-  /**
-   * Arco de espada creíble: cámara → diagonal de corte → follow-through.
-   * variant 0 diagonal, 1 revés, 2 vertical.
-   */
+  function bladeProgress(u: number): number {
+    const x = Math.min(1, Math.max(0, u));
+    if (x < 0.28) {
+      const t = x / 0.28;
+      return t * t * 0.18;
+    }
+    if (x < 0.58) {
+      const t = (x - 0.28) / 0.3;
+      const e = 1 - Math.pow(1 - t, 2.2);
+      return 0.18 + e * 0.62;
+    }
+    const t = (x - 0.58) / 0.42;
+    const e = t * t * (3 - 2 * t);
+    return 0.8 + e * 0.2;
+  }
+
   function applySwordArc(u: number, style: "slash" | "twohand" | "dualR", variant: number): void {
     if (!upperArmR) return;
     const a = bladeProgress(u);
     const kind = ((variant % 3) + 3) % 3;
-    // start → mid → end (deltas sobre armRest)
     let sUx: number, sUy: number, sUz: number, sLx: number;
     let eUx: number, eUy: number, eUz: number, eLx: number;
     let mUx: number, mUy: number, mUz: number, mLx: number;
@@ -593,28 +764,18 @@ export async function createHero(): Promise<HeroHandle> {
     let wEx: number, wEy: number, wEz: number;
 
     if (kind === 2) {
-      // Overhead chop
       sUx = -1.55; sUy = -0.15; sUz = 0.35; sLx = -1.05;
       mUx = -0.55; mUy = 0.05; mUz = -0.1; mLx = -0.25;
       eUx = 0.55; eUy = 0.2; eUz = -0.45; eLx = 0.35;
       wSx = -0.55; wSy = 0.15; wSz = 0.75;
       wEx = 1.15; wEy = -0.25; wEz = -1.05;
-    } else if (kind === 3) {
-      // Thrust / estocada
-      sUx = -0.55; sUy = 0.15; sUz = 0.25; sLx = -0.85;
-      mUx = -1.15; mUy = 0.05; mUz = -0.05; mLx = -0.35;
-      eUx = -0.45; eUy = 0.1; eUz = -0.2; eLx = -0.15;
-      wSx = -0.15; wSy = 0.05; wSz = 0.35;
-      wEx = 0.55; wEy = -0.1; wEz = -0.45;
     } else if (kind === 1) {
-      // Backhand: low-out → high-across
       sUx = -0.35; sUy = 0.75; sUz = -0.55; sLx = -0.55;
       mUx = -0.95; mUy = 0.1; mUz = 0.15; mLx = -0.35;
       eUx = -1.25; eUy = -0.65; eUz = 0.7; eLx = -0.15;
       wSx = 0.35; wSy = -0.45; wSz = -0.55;
       wEx = -0.85; wEy = 0.55; wEz = 1.1;
     } else {
-      // Forehand diagonal high → low across
       sUx = -1.4; sUy = -0.65; sUz = 0.85; sLx = -1.0;
       mUx = -0.75; mUy = 0.15; mUz = 0.05; mLx = -0.35;
       eUx = 0.35; eUy = 0.85; eUz = -0.75; eLx = 0.25;
@@ -640,12 +801,10 @@ export async function createHero(): Promise<HeroHandle> {
       lowerArmR.rotation.z = armRest.lR.z;
     }
 
-    // Muñeca: la hoja adelanta el corte (edge lead)
     const wr = a < 0.5 ? a / 0.5 : 1;
     handGrip.rotation.x = handGripRest.rx + wSx + (wEx - wSx) * wr;
     handGrip.rotation.y = handGripRest.ry + wSy + (wEy - wSy) * wr;
     handGrip.rotation.z = handGripRest.rz + wSz + (wEz - wSz) * wr;
-    // Ligero avance del grip en el impacto
     const thrust = Math.sin(Math.min(1, Math.max(0, (a - 0.12) / 0.45)) * Math.PI) * 0.03;
     handGrip.position.set(handGripRest.px, handGripRest.py + thrust, handGripRest.pz + thrust * 0.6);
 
@@ -656,7 +815,6 @@ export async function createHero(): Promise<HeroHandle> {
       if (lowerArmL) lowerArmL.rotation.x = armRest.lL.x - 0.5 * pulse;
       offhandGrip.rotation.z = -0.9 * pulse;
     } else if (style === "twohand" && upperArmL) {
-      // Semilla: izquierda acompaña; luego IK la pega a la empuñadura
       upperArmL.rotation.x = armRest.uL.x + lerp2(sUx * 0.75, mUx * 0.7, eUx * 0.65, a);
       upperArmL.rotation.y = armRest.uL.y - lerp2(sUy, mUy, eUy, a) * 0.85 - 0.35;
       upperArmL.rotation.z = armRest.uL.z - lerp2(sUz, mUz, eUz, a) * 0.7;
@@ -712,22 +870,18 @@ export async function createHero(): Promise<HeroHandle> {
     lastU = u;
     lastVariant = variant;
     lastBlocking = blocking;
-    if (blocking || anim === "block") {
-      for (const s of slashVariants) s.weight = 0;
-      resetHandGrip();
-      return;
-    }
-    const usePunch =
-      anim === "throw" || anim === "dualL" || anim === "bow" || anim === "crossbow";
-    // Un solo clip estable (sin salto a mitad del swing); brazos van procedural
-    const clip = usePunch ? slashB : slashA;
-    const scrubU =
-      anim === "slash" || anim === "twohand" || anim === "dualR" ? bladeProgress(u) : u;
-    scrubClip(clip, scrubU, false);
   }
 
   function applySlash(u: number, variant = 0): void {
     applyCombat(u, variant === 1 ? "dualL" : "slash", false, variant);
+  }
+
+  let wasAir = false;
+  let swingOn = false;
+
+  function combatAction(): THREE.AnimationAction {
+    if (lastAnim === "punch") return punch;
+    return slashA;
   }
 
   function update(
@@ -739,54 +893,58 @@ export async function createHero(): Promise<HeroHandle> {
     stance: CombatAnimKind | "idle" | "onehand" = "idle",
     activelyBlocking = false,
     locoScale = 1,
+    locFwd = 1,
+    locStrafe = 0,
+    airborne = false,
   ): void {
     if (!activelyBlocking) lastBlocking = false;
-    // Locomoción siempre (salvo swing de ataque que usa clips de slash)
-    if (!swinging) {
-      for (const s of slashVariants) {
-        s.weight = THREE.MathUtils.damp(s.weight, 0, 10, dt);
-      }
-      const wantRun = moving && running ? 1 : 0;
-      const wantWalk = moving && !running ? 1 : 0;
-      run.weight = THREE.MathUtils.damp(run.weight, wantRun, 14, dt);
-      walk.weight = THREE.MathUtils.damp(walk.weight, wantWalk, 12, dt);
-      idle.weight = THREE.MathUtils.damp(idle.weight, moving ? 0 : 1, 12, dt);
+    if (swinging) {
+      idle.weight = 0;
+      walk.weight = 0;
+      run.weight = 0;
+      jump.weight = 0;
+      const act = combatAction();
+      if (!swingOn) {
+        punch.weight = 0;
+        for (const s of slashVariants) s.weight = 0;
+        act.reset();
+        act.setLoop(THREE.LoopOnce, 1);
+        act.clampWhenFinished = true;
+        act.enabled = true;
+        act.paused = false;
+        act.weight = 1;
+        const dur = Math.max(0.2, act.getClip().duration);
+        act.timeScale = dur / 0.52;
+        act.play();
+      } else act.weight = 1;
+      swingOn = true;
+    } else {
+      swingOn = false;
+      punch.weight = 0;
+      for (const s of slashVariants) s.weight = 0;
       idle.paused = false;
       walk.paused = false;
       run.paused = false;
-      // Speed base de la animación (1 = clip a tiempo real Mixamo).
-      // 0.72 walk / 0.78 run = más lentos de arranque; locoScale (desde m/s del player) los acelera.
-      walk.timeScale = 1.1 * locoScale;
-      run.timeScale = 1.05 * locoScale;
+      jump.paused = false;
+      idle.enabled = true;
+      walk.enabled = true;
+      run.enabled = true;
+      jump.enabled = true;
+      const wantRun = moving && running && !airborne;
+      const wantWalk = moving && !running && !airborne;
+      walk.weight = THREE.MathUtils.damp(walk.weight, wantWalk ? 1 : 0, 12, dt);
+      run.weight = THREE.MathUtils.damp(run.weight, wantRun ? 1 : 0, 12, dt);
+      jump.weight = THREE.MathUtils.damp(jump.weight, airborne ? 1 : 0, 16, dt);
+      idle.weight = THREE.MathUtils.damp(idle.weight, !moving && !airborne ? 1 : 0, 12, dt);
+      if (airborne && !wasAir) jump.reset().play();
+      wasAir = airborne;
     }
     mixer.update(dt);
-    // Run: menos zancada de brazos, codos afuera (no hacia el torso)
-    if (!swinging && run.weight > 0.15 && upperArmR && upperArmL) {
-      const k = run.weight;
-      upperArmR.rotation.z = armRest.uR.z - 0.28 * k;
-      upperArmL.rotation.z = armRest.uL.z + 0.28 * k;
-      upperArmR.rotation.x = THREE.MathUtils.lerp(upperArmR.rotation.x, armRest.uR.x - 0.35, 0.35 * k);
-      upperArmL.rotation.x = THREE.MathUtils.lerp(upperArmL.rotation.x, armRest.uL.x - 0.35, 0.35 * k);
-      if (lowerArmR) lowerArmR.rotation.x = THREE.MathUtils.lerp(lowerArmR.rotation.x, armRest.lR.x - 0.25, 0.3 * k);
-      if (lowerArmL) lowerArmL.rotation.x = THREE.MathUtils.lerp(lowerArmL.rotation.x, armRest.lL.x - 0.25, 0.3 * k);
-    }
-    // Overlay de brazos DESPUÉS del mixer (no congela piernas)
-    if (swinging) {
-      applyArmOverlay(lastAnim, lastU, false);
-    } else {
+    poseOverlay = null;
+    if (!swinging) {
       resetHandGrip();
-      if (activelyBlocking || lastBlocking) {
-        applyArmOverlay("block", 1, true);
-      } else if (stance === "block") {
-        applyArmOverlay("block", 1, false);
-      } else if (stance === "twohand") {
-        applyTwoHandCarry();
-      } else if (stance === "bow" || stance === "crossbow") {
-        applyArmOverlay(stance, 0.2, false);
-      } else if (stance === "onehand" && activeSlash.weight > 0.05) {
-        applyArmOverlay("onehand", 0, false);
-      }
-    }
+      if (stance === "twohand") applyTwoHandCarry();
+    } else if (lastAnim === "punch") closeFists(true);
     const gripping = !!handGrip.children[0]?.userData.twoHandGrip;
     if (gripping) closeFists(stance === "twohand" || (swinging && lastAnim === "twohand"));
     if (canHideHead) headBone.scale.setScalar(fpsView ? 0.001 : 1);
@@ -809,8 +967,12 @@ export async function createHero(): Promise<HeroHandle> {
     gloveGripR,
     setHurt,
     setFps,
+    getEyeWorld,
     update,
     applyCombat,
     applySlash,
+    setPoseOverlay,
+    tickEditor,
+    sampleClipPose,
   };
 }
