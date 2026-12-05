@@ -432,9 +432,9 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         tg = 76;
         tb = 52;
       }
-      d[i] = tr * 0.82 + r * 0.18;
-      d[i + 1] = tg * 0.82 + g * 0.18;
-      d[i + 2] = tb * 0.82 + b * 0.18;
+      d[i] = tr * 0.35 + r * 0.65;
+      d[i + 1] = tg * 0.35 + g * 0.65;
+      d[i + 2] = tb * 0.35 + b * 0.65;
     }
     ctx.putImageData(im, x0, y0);
   };
@@ -595,14 +595,92 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   groundGeo.setAttribute("color", new THREE.BufferAttribute(gCol, 3));
   groundGeo.setAttribute("elev", new THREE.BufferAttribute(gElev, 1));
   paintGround(0, 0);
+
+  const makeMatTex = (
+    kind: "grass" | "rock" | "sand" | "snow" | "dirt" | "tundra",
+  ): THREE.CanvasTexture => {
+    const c = document.createElement("canvas");
+    c.width = c.height = 256;
+    const ctx = c.getContext("2d")!;
+    const img = ctx.createImageData(256, 256);
+    const d = img.data;
+    const h01 = (x: number, y: number) => {
+      const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+      return n - Math.floor(n);
+    };
+    for (let y = 0; y < 256; y++) {
+      for (let x = 0; x < 256; x++) {
+        const n0 = h01(x * 0.07, y * 0.07);
+        const n1 = h01(x * 0.21, y * 0.19);
+        const n2 = h01(x * 0.55, y * 0.48);
+        let r = 0;
+        let g = 0;
+        let b = 0;
+        if (kind === "grass") {
+          const blade = ((x * 3 + y * 17) % 11) / 11;
+          r = 38 + n0 * 28 + blade * 18;
+          g = 78 + n1 * 55 + blade * 35;
+          b = 28 + n2 * 22;
+        } else if (kind === "rock") {
+          const chip = n2 > 0.72 ? 40 : n1 > 0.55 ? 18 : 0;
+          r = 78 + n0 * 42 + chip;
+          g = 74 + n1 * 36 + chip * 0.85;
+          b = 68 + n2 * 30 + chip * 0.7;
+        } else if (kind === "sand") {
+          const ripple = 0.5 + 0.5 * Math.sin(x * 0.18 + n0 * 4);
+          r = 168 + ripple * 42 + n1 * 18;
+          g = 142 + ripple * 28 + n2 * 14;
+          b = 92 + ripple * 16;
+        } else if (kind === "snow") {
+          const grain = n0 * 18 + n2 * 10;
+          r = 220 + grain;
+          g = 228 + grain * 0.9;
+          b = 236 + grain * 0.7;
+        } else if (kind === "tundra") {
+          r = 92 + n0 * 36 + n2 * 10;
+          g = 98 + n1 * 28;
+          b = 72 + n2 * 22;
+        } else {
+          r = 86 + n0 * 40;
+          g = 64 + n1 * 28;
+          b = 42 + n2 * 18;
+        }
+        const i = (y * 256 + x) * 4;
+        d[i] = Math.min(255, r);
+        d[i + 1] = Math.min(255, g);
+        d[i + 2] = Math.min(255, b);
+        d[i + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+    tex.needsUpdate = true;
+    return tex;
+  };
+  const texGrass = makeMatTex("grass");
+  const texRock = makeMatTex("rock");
+  const texSand = makeMatTex("sand");
+  const texSnow = makeMatTex("snow");
+  const texDirt = makeMatTex("dirt");
+  const texTundra = makeMatTex("tundra");
+
   const groundMat = new THREE.MeshStandardMaterial({
     map: satTex,
     vertexColors: true,
-    roughness: 0.9,
-    metalness: 0.03,
-    envMapIntensity: 0.28,
+    roughness: 0.92,
+    metalness: 0.02,
+    envMapIntensity: 0.22,
   });
   groundMat.onBeforeCompile = (sh) => {
+    sh.uniforms.uTexGrass = { value: texGrass };
+    sh.uniforms.uTexRock = { value: texRock };
+    sh.uniforms.uTexSand = { value: texSand };
+    sh.uniforms.uTexSnow = { value: texSnow };
+    sh.uniforms.uTexDirt = { value: texDirt };
+    sh.uniforms.uTexTundra = { value: texTundra };
     sh.vertexShader = sh.vertexShader
       .replace(
         "#include <common>",
@@ -626,6 +704,12 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         varying vec3 vWorldPosFW;
         varying vec3 vWorldNFW;
         varying float vElevFW;
+        uniform sampler2D uTexGrass;
+        uniform sampler2D uTexRock;
+        uniform sampler2D uTexSand;
+        uniform sampler2D uTexSnow;
+        uniform sampler2D uTexDirt;
+        uniform sampler2D uTexTundra;
         float fwHash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453123); }
         float fwNoise(vec2 p){
           vec2 i = floor(p), f = fract(p);
@@ -643,54 +727,57 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         float satAmt = max(max(sat.r, sat.g), sat.b) - min(min(sat.r, sat.g), sat.b);
         float slope = 1.0 - clamp(dot(normalize(vWorldNFW), vec3(0.0, 1.0, 0.0)), 0.0, 1.0);
         float elevM = vElevFW;
-        // Nieve solo alta + satélite brillante/gris (no por altura de juego).
-        float snowLook = smoothstep(0.72, 0.9, lum) * (1.0 - smoothstep(0.05, 0.22, satAmt));
-        float snowHi = smoothstep(2800.0, 4200.0, elevM);
-        float snow = clamp(snowHi * (0.35 + 0.65 * snowLook) + snowLook * smoothstep(2200.0, 3200.0, elevM) * 0.45, 0.0, 1.0);
-        float rock = smoothstep(0.28, 0.7, slope) * (1.0 - snow);
-        float sand = smoothstep(0.0, 250.0, elevM) * (1.0 - smoothstep(700.0, 1400.0, elevM)) * (1.0 - rock) * (1.0 - snow);
-        sand *= smoothstep(0.02, 0.24, sat.r - sat.b + sat.g * 0.2);
-        float grass = smoothstep(0.2, 0.68, sat.g) * smoothstep(0.03, 0.25, sat.g - sat.r) * (1.0 - rock) * (1.0 - snow);
-        float dirt = max(0.0, 1.0 - max(max(snow, rock), max(sand, grass)));
-        float sumW = snow + rock + sand + grass + dirt + 1e-5;
-        snow /= sumW; rock /= sumW; sand /= sumW; grass /= sumW; dirt /= sumW;
-        vec3 cSnow = vec3(0.84, 0.88, 0.9);
-        vec3 cRock = vec3(0.42, 0.4, 0.37);
-        vec3 cSand = vec3(0.73, 0.62, 0.44);
-        vec3 cGrass = vec3(0.24, 0.38, 0.17);
-        vec3 cDirt = vec3(0.36, 0.29, 0.2);
-        vec2 uvA = vWorldPosFW.xz * 0.09;
-        float n1 = fwNoise(uvA);
-        float n2 = fwNoise(vWorldPosFW.xz * 0.32);
-        float grassFiber = smoothstep(0.45, 0.68, fwNoise(vWorldPosFW.xz * vec2(0.8, 1.9)));
-        float sandRipples = 0.5 + 0.5 * sin(vWorldPosFW.x * 0.22 + fwNoise(vWorldPosFW.xz * 0.2) * 3.14);
-        float rockChips = smoothstep(0.58, 0.92, n2);
-        float snowGrain = fwNoise(vWorldPosFW.xz * 0.7);
-        vec3 texMod =
-          cSnow * (0.92 + snowGrain * 0.12) * snow +
-          cRock * (0.78 + rockChips * 0.28) * rock +
-          cSand * (0.86 + sandRipples * 0.2) * sand +
-          cGrass * (0.82 + grassFiber * 0.24) * grass +
-          cDirt * (0.8 + n1 * 0.2) * dirt;
-        float micro = 0.9 + (n1 - 0.5) * 0.18 + (satAmt - 0.08) * 0.2;
-        diffuseColor.rgb = mix(sat * 0.62, texMod, 0.8) * micro;`,
+        float snowLook = smoothstep(0.74, 0.92, lum) * (1.0 - smoothstep(0.04, 0.2, satAmt));
+        float snow = clamp(smoothstep(2800.0, 4200.0, elevM) * (0.4 + 0.6 * snowLook) + snowLook * smoothstep(2300.0, 3400.0, elevM) * 0.35, 0.0, 1.0);
+        float rock = smoothstep(0.22, 0.62, slope) * (1.0 - snow);
+        float sand = smoothstep(0.0, 220.0, elevM) * (1.0 - smoothstep(650.0, 1300.0, elevM)) * (1.0 - rock) * (1.0 - snow);
+        sand *= max(smoothstep(0.0, 0.2, sat.r - sat.b + sat.g * 0.15), smoothstep(0.55, 0.85, lum) * (1.0 - smoothstep(0.2, 0.55, sat.g - sat.r)));
+        float grass = smoothstep(0.18, 0.7, sat.g) * smoothstep(0.02, 0.28, sat.g - sat.r) * (1.0 - rock) * (1.0 - snow) * (1.0 - sand);
+        float tundra = smoothstep(1200.0, 1800.0, elevM) * (1.0 - smoothstep(2400.0, 3100.0, elevM)) * (1.0 - snow) * (1.0 - rock) * (1.0 - grass * 0.7);
+        float dirt = max(0.0, 1.0 - max(max(snow, rock), max(max(sand, grass), tundra)));
+        float sumW = snow + rock + sand + grass + dirt + tundra + 1e-5;
+        snow /= sumW; rock /= sumW; sand /= sumW; grass /= sumW; dirt /= sumW; tundra /= sumW;
+        vec2 uvW = vWorldPosFW.xz * 0.11;
+        vec2 uvF = vWorldPosFW.xz * 0.31;
+        vec3 mGrass = texture2D(uTexGrass, uvW).rgb * 0.65 + texture2D(uTexGrass, uvF).rgb * 0.35;
+        vec3 mRock = texture2D(uTexRock, uvW * 0.7).rgb * 0.55 + texture2D(uTexRock, uvF * 1.4).rgb * 0.45;
+        vec3 mSand = texture2D(uTexSand, uvW * 0.85).rgb;
+        vec3 mSnow = texture2D(uTexSnow, uvW * 0.6).rgb;
+        vec3 mDirt = texture2D(uTexDirt, uvW).rgb;
+        vec3 mTundra = texture2D(uTexTundra, uvW * 0.9).rgb;
+        vec3 mats = mSnow * snow + mRock * rock + mSand * sand + mGrass * grass + mDirt * dirt + mTundra * tundra;
+        float macro = 0.92 + (fwNoise(vWorldPosFW.xz * 0.04) - 0.5) * 0.14;
+        // Materiales dominan; satélite solo da variación regional suave.
+        diffuseColor.rgb = mix(sat * 0.85, mats, 0.88) * macro;`,
       )
       .replace(
         "#include <roughnessmap_fragment>",
         `#include <roughnessmap_fragment>
         float slopeFW = 1.0 - clamp(dot(normalize(vWorldNFW), vec3(0.0, 1.0, 0.0)), 0.0, 1.0);
         float elevFW = vElevFW;
-        float lumFW = length(diffuseColor.rgb) * 0.577;
-        float snowLookFW = smoothstep(0.72, 0.9, lumFW);
-        float snowFW = clamp(smoothstep(2800.0, 4200.0, elevFW) * (0.35 + 0.65 * snowLookFW), 0.0, 1.0);
-        float rockFW = smoothstep(0.28, 0.7, slopeFW) * (1.0 - snowFW);
-        float sandFW = smoothstep(0.0, 250.0, elevFW) * (1.0 - smoothstep(700.0, 1400.0, elevFW)) * (1.0 - rockFW) * (1.0 - snowFW);
-        float grassFW = (1.0 - rockFW) * (1.0 - snowFW) * (1.0 - sandFW);
-        float dirtFW = max(0.0, 1.0 - max(max(snowFW, rockFW), max(sandFW, grassFW)));
-        float sumFW = snowFW + rockFW + sandFW + grassFW + dirtFW + 1e-5;
-        snowFW/=sumFW; rockFW/=sumFW; sandFW/=sumFW; grassFW/=sumFW; dirtFW/=sumFW;
-        float matRough = snowFW * 0.76 + rockFW * 0.93 + sandFW * 0.88 + grassFW * 0.98 + dirtFW * 0.9;
-        roughnessFactor = clamp(matRough, 0.05, 1.0);`,
+        float snowFW = smoothstep(2800.0, 4200.0, elevFW);
+        float rockFW = smoothstep(0.22, 0.62, slopeFW) * (1.0 - snowFW);
+        float sandFW = smoothstep(0.0, 220.0, elevFW) * (1.0 - smoothstep(650.0, 1300.0, elevFW)) * (1.0 - rockFW) * (1.0 - snowFW);
+        float grassFW = (1.0 - rockFW) * (1.0 - snowFW) * (1.0 - sandFW) * 0.55;
+        float tundraFW = smoothstep(1200.0, 1800.0, elevFW) * (1.0 - smoothstep(2400.0, 3100.0, elevFW)) * (1.0 - snowFW);
+        float dirtFW = max(0.0, 1.0 - max(max(snowFW, rockFW), max(max(sandFW, grassFW), tundraFW)));
+        float sumFW = snowFW + rockFW + sandFW + grassFW + dirtFW + tundraFW + 1e-5;
+        snowFW/=sumFW; rockFW/=sumFW; sandFW/=sumFW; grassFW/=sumFW; dirtFW/=sumFW; tundraFW/=sumFW;
+        roughnessFactor = clamp(snowFW * 0.72 + rockFW * 0.95 + sandFW * 0.86 + grassFW * 0.98 + dirtFW * 0.9 + tundraFW * 0.94, 0.05, 1.0);`,
+      )
+      .replace(
+        "#include <normal_fragment_begin>",
+        `#include <normal_fragment_begin>
+        {
+          float slopeB = 1.0 - clamp(dot(normalize(vWorldNFW), vec3(0.0, 1.0, 0.0)), 0.0, 1.0);
+          float rockB = smoothstep(0.22, 0.62, slopeB);
+          float nL = fwNoise(vWorldPosFW.xz * 0.55);
+          float nR = fwNoise(vWorldPosFW.xz * 0.55 + vec2(0.08, 0.0));
+          float nU = fwNoise(vWorldPosFW.xz * 0.55 + vec2(0.0, 0.08));
+          float bump = mix(0.1, 0.42, rockB);
+          vec3 bumpN = normalize(vec3((nL - nR) * bump, 1.0, (nL - nU) * bump));
+          normal = normalize(normal + bumpN * 0.65);
+        }`,
       );
   };
   const ground = new THREE.Mesh(
@@ -818,30 +905,40 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   let terrainOx = 0;
   let terrainOz = 0;
 
-  const rockMat = new THREE.MeshLambertMaterial({ color: 0x5c574c });
+  const rockMat = new THREE.MeshStandardMaterial({ color: 0x6a655c, roughness: 0.95, metalness: 0.05 });
   const woodMat = new THREE.MeshLambertMaterial({ color: 0x4a3018 });
   const canopyMat = new THREE.MeshLambertMaterial({ color: 0x2d5a24 });
-  const grassMat = new THREE.MeshLambertMaterial({ color: 0x4a7a32 });
-  const soilMat = new THREE.MeshLambertMaterial({ color: 0x5a4630 });
-  const sandMat = new THREE.MeshLambertMaterial({ color: 0xc2a66a });
-  const snowMat = new THREE.MeshLambertMaterial({ color: 0xe8eef4 });
-  const MAX_TREE = 90;
-  const MAX_GRASS = 180;
-  const MAX_DIRT = 50;
-  const MAX_SAND = 60;
-  const MAX_SNOW = 50;
-  const MAX_ROCK = 40;
+  const grassMat = new THREE.MeshStandardMaterial({
+    color: 0x4a7a32,
+    roughness: 1,
+    metalness: 0,
+    side: THREE.DoubleSide,
+  });
+  const soilMat = new THREE.MeshStandardMaterial({ color: 0x5a4630, roughness: 0.95 });
+  const sandMat = new THREE.MeshStandardMaterial({ color: 0xc2a66a, roughness: 0.88 });
+  const snowMat = new THREE.MeshStandardMaterial({ color: 0xe8eef4, roughness: 0.78 });
+  const tundraMat = new THREE.MeshStandardMaterial({ color: 0x6e7458, roughness: 0.96, side: THREE.DoubleSide });
+  const MAX_TREE = 140;
+  const MAX_GRASS = 2200;
+  const MAX_DIRT = 280;
+  const MAX_SAND = 420;
+  const MAX_SNOW = 420;
+  const MAX_ROCK = 520;
+  const MAX_TUNDRA = 360;
   const treeTrunk = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.16, 0.28, 3.4, 5), woodMat, MAX_TREE);
   const treeCanopy = new THREE.InstancedMesh(new THREE.SphereGeometry(1.35, 5, 4), canopyMat, MAX_TREE);
-  const grassIm = new THREE.InstancedMesh(new THREE.ConeGeometry(0.16, 0.55, 3), grassMat, MAX_GRASS);
-  const dirtIm = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.22, 0), soilMat, MAX_DIRT);
-  const sandIm = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.28, 0), sandMat, MAX_SAND);
-  const snowIm = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.32, 0), snowMat, MAX_SNOW);
-  const rockIm = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.45, 0), rockMat, MAX_ROCK);
-  for (const m of [treeTrunk, treeCanopy, grassIm, dirtIm, sandIm, snowIm, rockIm]) {
+  const grassGeo = new THREE.PlaneGeometry(0.22, 0.55);
+  grassGeo.translate(0, 0.275, 0);
+  const grassIm = new THREE.InstancedMesh(grassGeo, grassMat, MAX_GRASS);
+  const dirtIm = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.2, 0), soilMat, MAX_DIRT);
+  const sandIm = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.26, 0), sandMat, MAX_SAND);
+  const snowIm = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.34, 0), snowMat, MAX_SNOW);
+  const rockIm = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.5, 0), rockMat, MAX_ROCK);
+  const tundraIm = new THREE.InstancedMesh(grassGeo, tundraMat, MAX_TUNDRA);
+  for (const m of [treeTrunk, treeCanopy, grassIm, dirtIm, sandIm, snowIm, rockIm, tundraIm]) {
     m.frustumCulled = true;
-    m.castShadow = m === treeTrunk;
-    m.receiveShadow = false;
+    m.castShadow = m === treeTrunk || m === rockIm;
+    m.receiveShadow = m === rockIm || m === dirtIm || m === sandIm || m === snowIm;
     scene.add(m);
   }
   const scatterDummy = new THREE.Object3D();
@@ -849,9 +946,18 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     const n = Math.sin(x * 127.1 + z * 311.7) * 43758.5453;
     return n - Math.floor(n);
   };
-  const setInst = (mesh: THREE.InstancedMesh, i: number, x: number, y: number, z: number, s: number, ry: number) => {
+  const setInst = (
+    mesh: THREE.InstancedMesh,
+    i: number,
+    x: number,
+    y: number,
+    z: number,
+    s: number,
+    ry: number,
+    rx = 0,
+  ) => {
     scatterDummy.position.set(x, y, z);
-    scatterDummy.rotation.set(0, ry, 0);
+    scatterDummy.rotation.set(rx, ry, 0);
     scatterDummy.scale.setScalar(s);
     scatterDummy.updateMatrix();
     mesh.setMatrixAt(i, scatterDummy.matrix);
@@ -863,58 +969,83 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     scatterX = px;
     scatterZ = pz;
     lastScatterAt = performance.now();
-    treeTrunk.count = treeCanopy.count = grassIm.count = dirtIm.count = sandIm.count = snowIm.count = rockIm.count = 0;
-    return;
     let nt = 0;
     let ng = 0;
     let nd = 0;
     let ns = 0;
     let nw = 0;
     let nr = 0;
-    const CELL = 8;
-    const R = 48;
+    let ntu = 0;
+    const CELL = 3.2;
+    const R = 70;
     const cx0 = Math.floor((px - R) / CELL);
     const cx1 = Math.floor((px + R) / CELL);
     const cz0 = Math.floor((pz - R) / CELL);
     const cz1 = Math.floor((pz + R) / CELL);
     for (let cz = cz0; cz <= cz1; cz++) {
       for (let cx = cx0; cx <= cx1; cx++) {
-        const x = (cx + 0.18 + hash01(cx, 3.1) * 0.64) * CELL;
-        const z = (cz + 0.18 + hash01(cz, 4.7) * 0.64) * CELL;
-        if ((x - px) ** 2 + (z - pz) ** 2 > R * R) continue;
+        const x = (cx + 0.12 + hash01(cx, 3.1) * 0.76) * CELL;
+        const z = (cz + 0.12 + hash01(cz, 4.7) * 0.76) * CELL;
+        const d2 = (x - px) ** 2 + (z - pz) ** 2;
+        if (d2 > R * R) continue;
         const t = sampleTerrain(x, z);
         if (t.water) continue;
         const { lat } = gameToLatLon(x, z);
         const alat = Math.abs(lat);
-        const snow = t.elev > 1600 || alat > 66 || (alat > 52 && t.elev > 500);
-        const sand = !snow && alat < 30 && t.elev < 1100 && t.elev > 1;
-        const green = !snow && !sand && t.elev > 1 && t.elev < 1700 && alat < 66;
+        const eL = sampleTerrain(x - 2.5, z).h;
+        const eR = sampleTerrain(x + 2.5, z).h;
+        const eN = sampleTerrain(x, z - 2.5).h;
+        const eS = sampleTerrain(x, z + 2.5).h;
+        const slope = Math.min(1, Math.hypot(eR - eL, eS - eN) * 0.45);
+        const snow = t.elev > 2800 || (t.elev > 2200 && alat > 40) || alat > 66;
+        const rock = !snow && slope > 0.35;
+        const sand = !snow && !rock && ((alat < 32 && t.elev < 900 && t.elev > 2) || (t.elev < 40 && t.elev > 1));
+        const tundra = !snow && !rock && !sand && t.elev > 1400 && t.elev < 2600;
+        const green = !snow && !rock && !sand && !tundra && t.elev > 2 && t.elev < 1900 && alat < 66;
         const h = hash01(cx * 1.17, cz * 0.93);
-        if (green && h < 0.5 && nt < MAX_TREE) {
+        const near = d2 < 28 * 28;
+        if (green && h < 0.22 && nt < MAX_TREE && !near) {
           const s = 0.85 + hash01(cx, 4.4) * 1.4;
           const ry = hash01(cz, 5.2) * 6.3;
           setInst(treeTrunk, nt, x, t.h + 1.7 * s, z, s, ry);
           setInst(treeCanopy, nt, x, t.h + 3.5 * s, z, s, ry);
           nt++;
         }
-        if (green && ng < MAX_GRASS && h < 0.42) {
-          setInst(grassIm, ng, x, t.h + 0.22, z, 0.8 + hash01(cx, 9.2) * 1.1, hash01(cz, 3) * 6);
+        if (green && ng < MAX_GRASS && (near ? h < 0.92 : h < 0.55)) {
+          setInst(grassIm, ng, x, t.h, z, 0.75 + hash01(cx, 9.2) * 1.35, hash01(cz, 3) * 6.28);
           ng++;
+          if (near && ng < MAX_GRASS) {
+            setInst(grassIm, ng, x + 0.18, t.h, z + 0.12, 0.7 + hash01(cz, 8) * 1.1, hash01(cx, 11) * 6.28);
+            ng++;
+          }
         }
-        if (sand && ns < MAX_SAND && h < 0.7) {
-          setInst(sandIm, ns, x, t.h + 0.08, z, 0.9 + hash01(cx, 12) * 1.6, hash01(cz, 13) * 6);
+        if (tundra && ntu < MAX_TUNDRA && h < 0.7) {
+          setInst(tundraIm, ntu, x, t.h, z, 0.55 + hash01(cx, 21) * 0.9, hash01(cz, 22) * 6.28);
+          ntu++;
+        }
+        if (sand && ns < MAX_SAND && h < 0.78) {
+          setInst(sandIm, ns, x, t.h + 0.05, z, 0.7 + hash01(cx, 12) * 1.8, hash01(cz, 13) * 6, hash01(cx, 31) * 0.5);
           ns++;
         }
-        if (snow && nw < MAX_SNOW && h < 0.65) {
-          setInst(snowIm, nw, x, t.h + 0.1, z, 0.8 + hash01(cx, 14) * 1.5, hash01(cz, 15) * 6);
+        if (snow && nw < MAX_SNOW && h < 0.8) {
+          setInst(snowIm, nw, x, t.h + 0.06, z, 0.7 + hash01(cx, 14) * 1.7, hash01(cz, 15) * 6);
           nw++;
         }
-        if (!snow && !sand && nd < MAX_DIRT && h > 0.82) {
-          setInst(dirtIm, nd, x, t.h + 0.06, z, 0.7 + hash01(cx, 16) * 1.1, hash01(cz, 17) * 6);
+        if (!snow && !sand && !rock && nd < MAX_DIRT && h > 0.78) {
+          setInst(dirtIm, nd, x, t.h + 0.04, z, 0.55 + hash01(cx, 16) * 1.2, hash01(cz, 17) * 6);
           nd++;
         }
-        if (nr < MAX_ROCK && (h > 0.9 || t.elev > 800) && hash01(cx, 18) < 0.35) {
-          setInst(rockIm, nr, x, t.h + 0.18, z, 0.6 + hash01(cz, 19) * 1.5, hash01(cx, 20) * 6);
+        if (nr < MAX_ROCK && (rock || (t.elev > 900 && h > 0.72) || (slope > 0.25 && h > 0.85))) {
+          setInst(
+            rockIm,
+            nr,
+            x,
+            t.h + 0.12,
+            z,
+            0.55 + hash01(cz, 19) * (rock ? 2.2 : 1.3),
+            hash01(cx, 20) * 6,
+            hash01(cz, 33) * 0.8,
+          );
           nr++;
         }
       }
@@ -925,14 +1056,9 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     sandIm.count = ns;
     snowIm.count = nw;
     rockIm.count = nr;
-    treeTrunk.instanceMatrix.needsUpdate = true;
-    treeCanopy.instanceMatrix.needsUpdate = true;
-    grassIm.instanceMatrix.needsUpdate = true;
-    dirtIm.instanceMatrix.needsUpdate = true;
-    sandIm.instanceMatrix.needsUpdate = true;
-    snowIm.instanceMatrix.needsUpdate = true;
-    rockIm.instanceMatrix.needsUpdate = true;
-    for (const m of [treeTrunk, treeCanopy, grassIm, dirtIm, sandIm, snowIm, rockIm]) {
+    tundraIm.count = ntu;
+    for (const m of [treeTrunk, treeCanopy, grassIm, dirtIm, sandIm, snowIm, rockIm, tundraIm]) {
+      m.instanceMatrix.needsUpdate = true;
       m.computeBoundingSphere();
     }
   };
@@ -1494,6 +1620,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   }
 
   function dispose(): void {
+    for (const t of [texGrass, texRock, texSand, texSnow, texDirt, texTundra, satTex]) t.dispose();
     groundMat.dispose();
     renderer.dispose();
     renderer.domElement.remove();
