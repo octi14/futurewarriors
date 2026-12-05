@@ -565,7 +565,6 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   const PAINT_BUDGET = 10_000;
   const beginPaintGround = (ox: number, oz: number) => {
     ensureOsmWater(ox, oz, TILE);
-    ensureOsmUrban(ox, oz);
     ensureSat(ox, oz);
     paintJob = { ox, oz, i: 0, n: 2 ** satBox.z };
   };
@@ -595,7 +594,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       if (t.water) tint.copy(sandC).lerp(new THREE.Color(0x1a1610), Math.min(0.92, 0.35 + t.depth * 0.04));
       else {
         const u = urbanCoverage(wx, wz);
-        if (u > 0.05) tint.setRGB(0.42 + u * 0.12, 0.42 + u * 0.1, 0.44 + u * 0.08);
+        if (u > 0.05) tint.setRGB(0.22 + u * 0.1, 0.22 + u * 0.08, 0.24 + u * 0.06);
         else tint.setRGB(0.92, 0.92, 0.9);
       }
       gCol[i * 3] = tint.r;
@@ -814,22 +813,21 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   ground.receiveShadow = true;
   scene.add(ground);
 
-  const MAX_URBAN_BUILD = 48;
-  const MAX_URBAN_ROAD = 64;
+  const MAX_URBAN_BUILD = 72;
+  const MAX_URBAN_ROAD = 96;
   const buildWallMat = new THREE.MeshStandardMaterial({
-    color: 0xb8b0a4,
-    roughness: 0.88,
-    metalness: 0.04,
-    vertexColors: false,
+    color: 0xd2c8b8,
+    roughness: 0.86,
+    metalness: 0.03,
   });
   const buildRoofMat = new THREE.MeshStandardMaterial({
-    color: 0x5a5550,
-    roughness: 0.78,
-    metalness: 0.06,
+    color: 0x3d3a36,
+    roughness: 0.74,
+    metalness: 0.05,
   });
   const roadMat = new THREE.MeshStandardMaterial({
-    color: 0x2e3034,
-    roughness: 0.95,
+    color: 0x1a1c20,
+    roughness: 0.96,
     metalness: 0.02,
   });
   const buildWallIm = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), buildWallMat, MAX_URBAN_BUILD);
@@ -838,7 +836,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   const buildColor = new THREE.InstancedBufferAttribute(new Float32Array(MAX_URBAN_BUILD * 3), 3);
   buildWallIm.instanceColor = buildColor;
   for (const m of [buildWallIm, buildRoofIm, roadIm]) {
-    m.castShadow = m === buildWallIm || m === buildRoofIm;
+    m.castShadow = true;
     m.receiveShadow = true;
     m.frustumCulled = false;
     m.count = 0;
@@ -856,17 +854,17 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     for (const b of buildings) {
       if (nb >= MAX_URBAN_BUILD) break;
       const th = sampleTerrain(b.x, b.z);
-      if (th.water) continue;
-      const wallH = Math.max(2.4, b.h);
+      if (th.water && th.depth > 1.2) continue;
+      const wallH = Math.max(3.2, b.h);
       urbanDummy.position.set(b.x, th.h + wallH * 0.5, b.z);
       urbanDummy.rotation.set(0, b.yaw, 0);
       urbanDummy.scale.set(b.w, wallH, b.d);
       urbanDummy.updateMatrix();
       buildWallIm.setMatrixAt(nb, urbanDummy.matrix);
-      const grey = 0.45 + b.tone * 0.35;
-      buildColor.setXYZ(nb, grey * 0.95, grey * 0.92, grey * 0.88);
-      urbanDummy.position.set(b.x, th.h + wallH + 0.12, b.z);
-      urbanDummy.scale.set(b.w * 1.04, 0.22, b.d * 1.04);
+      const grey = 0.55 + b.tone * 0.4;
+      buildColor.setXYZ(nb, grey, grey * 0.96, grey * 0.9);
+      urbanDummy.position.set(b.x, th.h + wallH + 0.18, b.z);
+      urbanDummy.scale.set(b.w * 1.06, 0.28, b.d * 1.06);
       urbanDummy.updateMatrix();
       buildRoofIm.setMatrixAt(nb, urbanDummy.matrix);
       nb++;
@@ -880,10 +878,10 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     for (const r of roads) {
       if (nr >= MAX_URBAN_ROAD) break;
       const th = sampleTerrain(r.x, r.z);
-      if (th.water) continue;
-      urbanDummy.position.set(r.x, th.h + 0.04, r.z);
+      if (th.water && th.depth > 0.8) continue;
+      urbanDummy.position.set(r.x, th.h + 0.06, r.z);
       urbanDummy.rotation.set(0, r.yaw, 0);
-      urbanDummy.scale.set(r.width, 0.08, Math.max(0.4, r.len));
+      urbanDummy.scale.set(r.width, 0.1, Math.max(0.6, r.len));
       urbanDummy.updateMatrix();
       roadIm.setMatrixAt(nr, urbanDummy.matrix);
       nr++;

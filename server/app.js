@@ -25,21 +25,42 @@ export function createApp() {
   app.post("/api/world/pickup", (req, res) => void handleWorldPickup(req, res));
   app.post("/api/world/drop", (req, res) => void handleWorldDrop(req, res));
   app.post("/api/overpass", async (req, res) => {
+    const mirrors = [
+      "https://overpass.kumi.systems/api/interpreter",
+      "https://overpass-api.de/api/interpreter",
+      "https://overpass.openstreetmap.ru/cgi/interpreter",
+    ];
     try {
       const data = typeof req.body?.data === "string" ? req.body.data : "";
       if (!data) {
         res.status(400).json({ error: "data" });
         return;
       }
-      const upstream = await fetch("https://overpass-api.de/api/interpreter", {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
-        body: `data=${encodeURIComponent(data)}`,
-      });
-      const text = await upstream.text();
-      res.status(upstream.status);
-      res.type(upstream.headers.get("content-type") || "application/json");
-      res.send(text);
+      let lastErr = "overpass";
+      for (const url of mirrors) {
+        try {
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), 12_000);
+          const upstream = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+            body: `data=${encodeURIComponent(data)}`,
+            signal: ctrl.signal,
+          });
+          clearTimeout(t);
+          const text = await upstream.text();
+          if (upstream.ok && text && !text.startsWith("<")) {
+            res.status(200);
+            res.type(upstream.headers.get("content-type") || "application/json");
+            res.send(text);
+            return;
+          }
+          lastErr = `HTTP ${upstream.status}`;
+        } catch (e) {
+          lastErr = e instanceof Error ? e.message : String(e);
+        }
+      }
+      res.status(502).json({ error: `overpass falló: ${lastErr}` });
     } catch (e) {
       console.error(e);
       res.status(502).json({ error: "overpass falló" });
