@@ -1,6 +1,51 @@
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { getDb } from "./db.js";
+import {
+  applyDrop,
+  applyHit,
+  applyPickup,
+  emptyWorld,
+  takePendingDamage,
+  tickSharedWorld,
+} from "./worldSim.js";
+
+async function loadOnlinePlayers(db) {
+  const cutoff = new Date(Date.now() - 8000);
+  const docs = await db
+    .collection("users")
+    .find(
+      { lat: { $ne: null }, lon: { $ne: null }, updatedAt: { $gte: cutoff } },
+      { projection: { username: 1, lat: 1, lon: 1, _id: 0 } },
+    )
+    .toArray();
+  return docs.filter((d) => Number.isFinite(d.lat) && Number.isFinite(d.lon));
+}
+
+async function loadAndTickWorld(db) {
+  const col = db.collection("world");
+  let doc = await col.findOne({ _id: "main" });
+  if (!doc) {
+    doc = emptyWorld();
+    await col.updateOne({ _id: "main" }, { $set: doc }, { upsert: true });
+  }
+  const players = await loadOnlinePlayers(db);
+  const next = tickSharedWorld(doc, players);
+  await col.updateOne(
+    { _id: "main" },
+    {
+      $set: {
+        ais: next.ais,
+        loot: next.loot,
+        spawnTimer: next.spawnTimer,
+        simAt: next.simAt,
+        pendingDmg: next.pendingDmg,
+      },
+    },
+    { upsert: true },
+  );
+  return next;
+}
 
 const JWT_SECRET = process.env.JWT_SECRET || "fw-dev-secret";
 
@@ -83,21 +128,22 @@ export async function handleSave(req, res) {
     const lat = Number(req.body?.lat);
     const lon = Number(req.body?.lon);
     const inventory = req.body?.inventory;
+    const motion = req.body?.motion;
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
       res.status(400).json({ error: "lat/lon" });
       return;
     }
     const db = await getDb();
+    const $set = {
+      lat,
+      lon,
+      inventory: inventory ?? {},
+      updatedAt: new Date(),
+    };
+    if (motion && typeof motion === "object") $set.motion = motion;
     await db.collection("users").updateOne(
       { username: user.sub },
-      {
-        $set: {
-          lat,
-          lon,
-          inventory: inventory ?? {},
-          updatedAt: new Date(),
-        },
-      },
+      { $set },
     );
     res.status(200).json({ ok: true });
   } catch (e) {
@@ -122,9 +168,17 @@ export async function handlePeers(req, res) {
       .collection("users")
       .find(
         { username: { $ne: user.sub }, lat: { $ne: null }, lon: { $ne: null } },
-        { projection: { username: 1, lat: 1, lon: 1, inventory: 1, _id: 0 } },
+        { projection: { username: 1, lat: 1, lon: 1, inventory: 1, motion: 1, _id: 0 } },
       )
       .toArray();
+    const world = await loadAndTickWorld(db);
+    const damage = takePendingDamage(world, user.sub);
+    if (damage > 0) {
+      await db.collection("world").updateOne(
+        { _id: "main" },
+        { $set: { pendingDmg: world.pendingDmg } },
+      );
+    }
     res.status(200).json({
       peers: docs
         .filter((d) => Number.isFinite(d.lat) && Number.isFinite(d.lon))
@@ -133,10 +187,102 @@ export async function handlePeers(req, res) {
           lat: d.lat,
           lon: d.lon,
           equipment: d.inventory?.equipment ?? null,
+          motion: d.motion ?? null,
         })),
+      ais: world.ais,
+      loot: world.loot,
+      damage,
     });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: "peers falló" });
+  }
+}
+
+export async function handleWorldHit(req, res) {
+  try {
+    const user = readToken(req);
+    if (!user?.sub) {
+      res.status(401).json({ error: "no token" });
+      return;
+    }
+    const db = await getDb();
+    const world = await loadAndTickWorld(db);
+    const result = applyHit(world, {
+      aiId: String(req.body?.aiId || ""),
+      damage: Number(req.body?.damage),
+      knockX: Number(req.body?.knockX) || 0,
+      knockZ: Number(req.body?.knockZ) || 0,
+      stun: Number(req.body?.stun) || 0,
+      lootItem: req.body?.lootItem ?? null,
+      username: user.sub,
+    });
+    await db.collection("world").updateOne(
+      { _id: "main" },
+      {
+        $set: {
+          ais: world.ais,
+          loot: world.loot,
+          spawnTimer: world.spawnTimer,
+          simAt: world.simAt,
+          pendingDmg: world.pendingDmg,
+        },
+      },
+      { upsert: true },
+    );
+    res.status(200).json(result);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "hit falló" });
+  }
+}
+
+export async function handleWorldPickup(req, res) {
+  try {
+    const user = readToken(req);
+    if (!user?.sub) {
+      res.status(401).json({ error: "no token" });
+      return;
+    }
+    const db = await getDb();
+    const world = await loadAndTickWorld(db);
+    const result = applyPickup(world, {
+      lootId: String(req.body?.lootId || ""),
+      username: user.sub,
+    });
+    await db.collection("world").updateOne(
+      { _id: "main" },
+      { $set: { ais: world.ais, loot: world.loot, simAt: world.simAt, pendingDmg: world.pendingDmg } },
+      { upsert: true },
+    );
+    res.status(200).json(result);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "pickup falló" });
+  }
+}
+
+export async function handleWorldDrop(req, res) {
+  try {
+    const user = readToken(req);
+    if (!user?.sub) {
+      res.status(401).json({ error: "no token" });
+      return;
+    }
+    const lat = Number(req.body?.lat);
+    const lon = Number(req.body?.lon);
+    const item = req.body?.item;
+    const db = await getDb();
+    const world = await loadAndTickWorld(db);
+    const result = applyDrop(world, { lat, lon, item, username: user.sub });
+    await db.collection("world").updateOne(
+      { _id: "main" },
+      { $set: { ais: world.ais, loot: world.loot, simAt: world.simAt, pendingDmg: world.pendingDmg } },
+      { upsert: true },
+    );
+    res.status(200).json(result);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "drop falló" });
   }
 }

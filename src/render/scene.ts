@@ -4,6 +4,7 @@ import { Sky } from "three/examples/jsm/objects/Sky.js";
 import { ELEMENT_COLORS } from "../shared/elements";
 import { hubsWithin, loadTransportHubs } from "../shared/transport";
 import type { PeerPos } from "../shared/api";
+import type { CombatAnimKind } from "../shared/types";
 import { ensureOsmWater, gameToLatLon, latLonToGame, sampleTerrain, terrainDirty, waterProximity } from "../shared/worldTerrain";
 import { tickWaterAudio } from "./waterAudio";
 import { moonDir, raDecToHoriz, sunDir } from "../shared/solar";
@@ -1123,10 +1124,65 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   }
 
   let peersList: PeerPos[] = [];
-  type PeerVis = { hero: HeroHandle; meshes: EquipMeshes; equipKey: string; lastX: number; lastZ: number };
+  type PeerVis = {
+    hero: HeroHandle;
+    meshes: EquipMeshes;
+    equipKey: string;
+    x: number;
+    z: number;
+    yaw: number;
+    tx: number;
+    tz: number;
+    tyaw: number;
+    vx: number;
+    vz: number;
+    walkPhase: number;
+    attackSwing: number;
+    attackSwingMax: number;
+    combatAnim: CombatAnimKind;
+    slashVariant: number;
+    moving: boolean;
+    running: boolean;
+    blocking: boolean;
+    sampleAt: number;
+    ready: boolean;
+  };
   const peerVis = new Map<string, PeerVis>();
   function setPeers(peers: PeerPos[]): void {
     peersList = peers;
+    const now = performance.now();
+    for (const peer of peers) {
+      if (!Number.isFinite(peer.lat) || !Number.isFinite(peer.lon)) continue;
+      const gp = latLonToGame(peer.lat, peer.lon);
+      const vis = peerVis.get(peer.username);
+      if (!vis) continue;
+      const dtNet = Math.max(0.016, (now - vis.sampleAt) / 1000);
+      if (vis.ready) {
+        vis.vx = (gp.x - vis.tx) / dtNet;
+        vis.vz = (gp.z - vis.tz) / dtNet;
+      }
+      vis.tx = gp.x;
+      vis.tz = gp.z;
+      vis.sampleAt = now;
+      const m = peer.motion;
+      if (m) {
+        if (Number.isFinite(m.facing)) vis.tyaw = m.facing + Math.PI;
+        vis.moving = !!m.moving;
+        vis.running = !!m.running;
+        vis.blocking = !!m.blocking;
+        vis.attackSwingMax = Math.max(0.05, Number(m.attackSwingMax) || SLASH_DURATION);
+        const swing = Math.max(0, Number(m.attackSwing) || 0);
+        if (swing > vis.attackSwing + 0.02) vis.attackSwing = swing;
+        else vis.attackSwing = swing;
+        if (typeof m.combatAnim === "string") vis.combatAnim = m.combatAnim as CombatAnimKind;
+        if (Number.isFinite(m.slashVariant)) vis.slashVariant = m.slashVariant | 0;
+      } else {
+        const spd = Math.hypot(vis.vx, vis.vz);
+        vis.moving = spd > 0.35;
+        vis.running = spd > 4.2;
+        if (spd > 0.35) vis.tyaw = Math.atan2(vis.vx, vis.vz) + Math.PI;
+      }
+    }
   }
   function asEquipment(raw: unknown): Equipment {
     if (!raw || typeof raw !== "object") return emptyEquipment();
@@ -1509,31 +1565,82 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
 
     const peerSeen = new Set<string>();
     if (world.spawned) {
+      const now = performance.now();
       for (const peer of peersList) {
         if (!Number.isFinite(peer.lat) || !Number.isFinite(peer.lon)) continue;
         peerSeen.add(peer.username);
         let vis = peerVis.get(peer.username);
+        const gp = latLonToGame(peer.lat, peer.lon);
         if (!vis) {
           const heroP = makePeerHero();
           heroP.root.rotation.y = Math.PI;
           const meshes = emptyEquipMeshes();
           mountEquipMeshes(heroP, meshes);
           scene.add(heroP.root);
-          vis = { hero: heroP, meshes, equipKey: "", lastX: 0, lastZ: 0 };
+          const m0 = peer.motion;
+          vis = {
+            hero: heroP,
+            meshes,
+            equipKey: "",
+            x: gp.x,
+            z: gp.z,
+            yaw: (m0 && Number.isFinite(m0.facing) ? m0.facing : 0) + Math.PI,
+            tx: gp.x,
+            tz: gp.z,
+            tyaw: (m0 && Number.isFinite(m0.facing) ? m0.facing : 0) + Math.PI,
+            vx: 0,
+            vz: 0,
+            walkPhase: 0,
+            attackSwing: Math.max(0, Number(m0?.attackSwing) || 0),
+            attackSwingMax: Math.max(0.05, Number(m0?.attackSwingMax) || SLASH_DURATION),
+            combatAnim: ((m0?.combatAnim as CombatAnimKind) || "slash"),
+            slashVariant: (m0?.slashVariant ?? 0) | 0,
+            moving: !!m0?.moving,
+            running: !!m0?.running,
+            blocking: !!m0?.blocking,
+            sampleAt: now,
+            ready: true,
+          };
           peerVis.set(peer.username, vis);
         }
-        const gp = latLonToGame(peer.lat, peer.lon);
-        const gh = sampleTerrain(gp.x, gp.z).h;
-        const moving =
-          Math.hypot(gp.x - vis.lastX, gp.z - vis.lastZ) > 0.08;
-        if (moving) {
-          vis.hero.root.rotation.y = Math.atan2(gp.x - vis.lastX, gp.z - vis.lastZ) + Math.PI;
-        }
-        vis.lastX = gp.x;
-        vis.lastZ = gp.z;
+        // Dead reckoning: costa con velocidad + chase al target de red.
+        const age = Math.min(0.35, (now - vis.sampleAt) / 1000);
+        const predX = vis.tx + vis.vx * age;
+        const predZ = vis.tz + vis.vz * age;
+        const chase = 1 - Math.exp(-14 * dt);
+        vis.x += (predX - vis.x) * chase;
+        vis.z += (predZ - vis.z) * chase;
+        let dyaw = vis.tyaw - vis.yaw;
+        while (dyaw > Math.PI) dyaw -= Math.PI * 2;
+        while (dyaw < -Math.PI) dyaw += Math.PI * 2;
+        vis.yaw += dyaw * (1 - Math.exp(-10 * dt));
+        const spd = Math.hypot(vis.vx, vis.vz);
+        const coasting = age < 0.28 && spd > 0.25;
+        const moving = vis.moving || coasting || Math.hypot(predX - vis.x, predZ - vis.z) > 0.04;
+        const running = vis.running || spd > 4.2;
+        if (moving) vis.walkPhase += dt * (running ? 10.5 : 7.2) * Math.min(1.4, Math.max(0.55, spd / 3.1 || 1));
+        if (vis.attackSwing > 0) vis.attackSwing = Math.max(0, vis.attackSwing - dt);
+        const swinging = vis.attackSwing > 0 && !vis.blocking;
+        const gh = sampleTerrain(vis.x, vis.z).h;
         vis.hero.root.visible = true;
-        vis.hero.root.position.set(gp.x, gh, gp.z);
-        vis.hero.update(dt, 0, moving, false);
+        vis.hero.root.position.set(vis.x, gh, vis.z);
+        vis.hero.root.rotation.y = vis.yaw;
+        if (swinging) {
+          const u = 1 - Math.min(1, vis.attackSwing / vis.attackSwingMax);
+          vis.hero.applyCombat(u, vis.combatAnim, false, vis.slashVariant);
+        } else if (vis.blocking) {
+          vis.hero.applyCombat(0, "block", true, 0);
+        }
+        vis.hero.update(
+          dt,
+          vis.walkPhase,
+          moving,
+          swinging,
+          running,
+          vis.blocking ? "block" : vis.combatAnim,
+          vis.blocking,
+          Math.max(0.55, Math.min(1.35, spd / 3.1 || 1)),
+        );
         const eq = asEquipment(peer.equipment);
         const key = equipKey(eq);
         if (key !== vis.equipKey) {

@@ -37,6 +37,12 @@ import {
   type PlayerInventorySave,
   type PlayerUser,
 } from "./shared/api";
+import {
+  applyNetSnapshot,
+  flushHits,
+  setNetShared,
+  smoothNetAis,
+} from "./sim/netWorld";
 import type { BagPlacement, CoreStats, Equipment } from "./shared/types";
 
 const app = document.getElementById("app")!;
@@ -164,7 +170,22 @@ function doAttack(): void {
 function persistNow(): void {
   if (!getToken() || !world.spawned) return;
   const { lat, lon } = gameToLatLon(world.player.pos.x, world.player.pos.y);
-  void savePlayer({ lat, lon, inventory: snapshotInventory(world) }).catch(() => {});
+  const p = world.player;
+  void savePlayer({
+    lat,
+    lon,
+    inventory: snapshotInventory(world),
+    motion: {
+      facing: p.facing,
+      moving: p.moving,
+      running: p.running,
+      attackSwing: p.attackSwing,
+      attackSwingMax: world.attackSwingMax || 0.4,
+      combatAnim: world.combatAnim,
+      slashVariant: world.slashVariant,
+      blocking: world.blocking,
+    },
+  }).catch(() => {});
 }
 
 window.addEventListener("keydown", (e) => {
@@ -314,14 +335,17 @@ window.addEventListener("visibilitychange", () => {
 window.addEventListener("resize", () => render.resize());
 function syncPeers(): void {
   if (!getToken()) return;
+  flushHits();
   void fetchPeers()
     .then((r) => {
       const peers = r.peers ?? [];
       hud.setPeers(peers);
       render.setPeers(peers);
+      applyNetSnapshot(world, r.ais ?? [], r.loot ?? [], r.damage ?? 0);
     })
     .catch(() => {});
 }
+setNetShared(!!getToken());
 setInterval(persistNow, 50);
 setInterval(syncPeers, 50);
 syncPeers();
@@ -393,6 +417,7 @@ function frame(now: number): void {
   }
   if (lmbHeld) doAttack();
   stepWorld(world, dt, readInput());
+  smoothNetAis(world, dt);
   render.sync(world);
   hud.update(world, projectWorld);
   requestAnimationFrame(frame);

@@ -2,6 +2,7 @@ import { aggregateCombatElements } from "../shared/elements";
 import { createRandomLootItem, isDualWieldable } from "../shared/gear";
 import { sampleTerrain } from "../shared/worldTerrain";
 import { getBagItem, moveBagItem, removeBagItem, tryPlaceItem } from "./bag";
+import { netReportDrop, netShared, netTryPickup, queueAiHit } from "./netWorld";
 import type {
   Actor,
   AxeParams,
@@ -595,9 +596,14 @@ function dropItemAtPlayer(world: WorldState, item: ItemInstance): void {
   const p = world.player;
   const ox = (Math.random() - 0.5) * 0.6;
   const oy = (Math.random() - 0.5) * 0.6;
+  const pos = { x: p.pos.x + ox, y: p.pos.y + oy };
+  if (netShared()) {
+    netReportDrop(item, pos);
+    return;
+  }
   world.loot.push({
     id: nextId("loot"),
-    pos: { x: p.pos.x + ox, y: p.pos.y + oy },
+    pos,
     item,
     ttl: LOOT_TTL_PLAYER,
     source: "player",
@@ -808,13 +814,19 @@ function updateProjectiles(world: WorldState, dt: number): void {
     for (const ai of world.ais) {
       if (!ai.alive || ai.role === "hunter") continue;
       if (dist(p.pos, ai.pos) > p.radius + 0.55) continue;
-      dealDamage(world, ai, playerStrike(world, p.damage));
+      const dmg = playerStrike(world, p.damage);
+      const willKill = ai.hp - dmg <= 0;
+      dealDamage(world, ai, dmg);
       const klen = Math.hypot(p.dirX, p.dirY) || 1;
-      ai.pos.x += (p.dirX / klen) * p.knock;
-      ai.pos.y += (p.dirY / klen) * p.knock;
+      const kx = (p.dirX / klen) * p.knock;
+      const ky = (p.dirY / klen) * p.knock;
+      ai.pos.x += kx;
+      ai.pos.y += ky;
       clampToMap(ai.pos, world.config.mapSize);
-      ai.stunTimer = Math.max(ai.stunTimer, p.stun + extraStun(world));
+      const stun = p.stun + extraStun(world);
+      ai.stunTimer = Math.max(ai.stunTimer, stun);
       ai.attackSwing = 0;
+      queueAiHit(ai.id, dmg, { x: kx, y: ky }, stun, willKill || !ai.alive);
       if (!ai.alive) {
         spawnLoot(world, ai.pos);
         setToast(world, "Impacto mortal");
@@ -861,6 +873,24 @@ export function pickupNearest(world: WorldState): void {
     setToast(world, "Nada cerca para recoger");
     return;
   }
+  if (netShared()) {
+    const drop = best;
+    world.loot = world.loot.filter((l) => l.id !== drop.id);
+    void netTryPickup(drop.id).then((item) => {
+      if (!item) {
+        world.loot.push(drop);
+        setToast(world, "No se pudo recoger");
+        return;
+      }
+      if (!tryAddItem(world, item)) {
+        netReportDrop(item, drop.pos);
+        setToast(world, "Inventario lleno");
+        return;
+      }
+      setToast(world, `Recogiste ${item.name}`);
+    });
+    return;
+  }
   if (!tryAddItem(world, best.item)) {
     setToast(world, "Inventario lleno");
     return;
@@ -870,6 +900,7 @@ export function pickupNearest(world: WorldState): void {
 }
 
 function spawnLoot(world: WorldState, pos: Vec2): void {
+  if (netShared()) return;
   const item = createRandomLootItem();
   world.loot.push({
     id: nextId("loot"),
@@ -1133,9 +1164,12 @@ function resolveSlashHit(world: WorldState): void {
     if (facingDot < minDot) continue;
     {
       const hit = getHitDamageBreakdown(world);
-      dealDamage(world, ai, playerStrike(world, outgoingDamage(player, hit.physical + hit.elemental) * dmgMult));
+      let raw =
+        playerStrike(world, outgoingDamage(player, hit.physical + hit.elemental) * dmgMult);
       if (offWeapon)
-        dealDamage(world, ai, playerStrike(world, outgoingDamage(player, offWeapon.stats.damage) * dmgMult));
+        raw += playerStrike(world, outgoingDamage(player, offWeapon.stats.damage) * dmgMult);
+      const willKill = ai.hp - raw <= 0;
+      dealDamage(world, ai, raw);
       const scissors = weapon?.kind === "club" && (weapon.params as ClubParams).subtype === "scissors";
       const woundP =
         (weapon?.stats.woundChance ?? 0) ||
@@ -1146,26 +1180,29 @@ function resolveSlashHit(world: WorldState): void {
         ai.bleedDps = Math.max(ai.bleedDps, 1.8 + player.core.strength * 0.04);
         setToast(world, "¡Herida abierta!");
       }
-    }
-    let kdx = ai.pos.x - player.pos.x;
-    let kdy = ai.pos.y - player.pos.y;
-    if (kind === "arc") {
-      // Empuje más lateral
-      const side = player.lastMoveX;
-      kdx += -player.lastMoveY * 0.8 * (side >= 0 ? 1 : -1);
-      kdy += player.lastMoveX * 0.8 * (side >= 0 ? 1 : -1);
-    }
-    const klen = Math.hypot(kdx, kdy) || 1;
-    const knock = AI_KNOCKBACK * knockMult;
-    ai.pos.x += (kdx / klen) * knock;
-    ai.pos.y += (kdy / klen) * knock;
-    clampToMap(ai.pos, world.config.mapSize);
-    ai.stunTimer = Math.max(ai.stunTimer, AI_STUN_ON_HIT * stunMult + extraStun(world));
-    ai.attackSwing = 0;
-    hits += 1;
-    if (!ai.alive) {
-      spawnLoot(world, ai.pos);
-      setToast(world, `${weapon?.name ?? "Golpe"} eliminó un enemigo`);
+      let kdx = ai.pos.x - player.pos.x;
+      let kdy = ai.pos.y - player.pos.y;
+      if (kind === "arc") {
+        const side = player.lastMoveX;
+        kdx += -player.lastMoveY * 0.8 * (side >= 0 ? 1 : -1);
+        kdy += player.lastMoveX * 0.8 * (side >= 0 ? 1 : -1);
+      }
+      const klen = Math.hypot(kdx, kdy) || 1;
+      const knock = AI_KNOCKBACK * knockMult;
+      const kx = (kdx / klen) * knock;
+      const ky = (kdy / klen) * knock;
+      ai.pos.x += kx;
+      ai.pos.y += ky;
+      clampToMap(ai.pos, world.config.mapSize);
+      const stun = AI_STUN_ON_HIT * stunMult + extraStun(world);
+      ai.stunTimer = Math.max(ai.stunTimer, stun);
+      ai.attackSwing = 0;
+      queueAiHit(ai.id, raw, { x: kx, y: ky }, stun, willKill || !ai.alive);
+      hits += 1;
+      if (!ai.alive) {
+        spawnLoot(world, ai.pos);
+        setToast(world, `${weapon?.name ?? "Golpe"} eliminó un enemigo`);
+      }
     }
   }
 
@@ -1355,7 +1392,7 @@ export function stepWorld(world: WorldState, dt: number, input: InputState): voi
     if (a.bleedTimer <= 0) a.bleedDps = 0;
   };
   tickBleed(player);
-  for (const ai of world.ais) tickBleed(ai);
+  if (!netShared()) for (const ai of world.ais) tickBleed(ai);
   if (player.attackSwing > 0 && player.attackSwing <= Math.max(0.05, world.attackSwingMax) * 0.55) {
     resolveSlashHit(world);
   }
@@ -1444,18 +1481,18 @@ export function stepWorld(world: WorldState, dt: number, input: InputState): voi
     player.running = false;
   }
 
-  updateAi(world, dt);
+  if (!netShared()) updateAi(world, dt);
 
   // Despawn loot / monedas por TTL + edad de caída
   for (const drop of world.loot) {
-    drop.ttl -= dt;
+    if (!netShared()) drop.ttl -= dt;
     drop.age += dt;
   }
   for (const c of world.coinDrops) {
     c.ttl -= dt;
     c.age += dt;
   }
-  if (world.loot.some((d) => d.ttl <= 0)) {
+  if (!netShared() && world.loot.some((d) => d.ttl <= 0)) {
     world.loot = world.loot.filter((d) => d.ttl > 0);
   }
   if (world.coinDrops.some((d) => d.ttl <= 0)) {

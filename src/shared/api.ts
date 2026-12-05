@@ -47,10 +47,22 @@ export function login(username: string, password: string): Promise<{ token: stri
   });
 }
 
+export type PeerMotion = {
+  facing: number;
+  moving: boolean;
+  running: boolean;
+  attackSwing: number;
+  attackSwingMax: number;
+  combatAnim: string;
+  slashVariant: number;
+  blocking: boolean;
+};
+
 export function savePlayer(payload: {
   lat: number;
   lon: number;
   inventory: PlayerInventorySave;
+  motion?: PeerMotion;
 }): Promise<{ ok: boolean }> {
   return req("/api/player/save", { method: "POST", body: JSON.stringify(payload) });
 }
@@ -60,8 +72,67 @@ export type PeerPos = {
   lat: number;
   lon: number;
   equipment?: unknown;
+  motion?: PeerMotion | null;
 };
 
-export function fetchPeers(): Promise<{ peers: PeerPos[] }> {
+export type NetAi = {
+  id: string;
+  role: "hunter" | "bug" | string;
+  lat: number;
+  lon: number;
+  facing: number;
+  hp: number;
+  maxHp: number;
+  speed: number;
+  alive: boolean;
+  deathTimer: number;
+  moving: boolean;
+  running: boolean;
+  attackSwing: number;
+  attackCooldown: number;
+  walkPhase: number;
+  stunTimer: number;
+  hurtTimer: number;
+};
+
+export type NetLoot = {
+  id: string;
+  lat: number;
+  lon: number;
+  item: unknown;
+  ttl: number;
+  age: number;
+  source?: string;
+};
+
+export function fetchPeers(): Promise<{
+  peers: PeerPos[];
+  ais?: NetAi[];
+  loot?: NetLoot[];
+  damage?: number;
+}> {
   return req("/api/players");
+}
+
+export function worldHit(payload: {
+  aiId: string;
+  damage: number;
+  knockX?: number;
+  knockZ?: number;
+  stun?: number;
+  lootItem?: unknown;
+}): Promise<{ ok: boolean; killed?: boolean; hp?: number }> {
+  return req("/api/world/hit", { method: "POST", body: JSON.stringify(payload) });
+}
+
+export function worldPickup(lootId: string): Promise<{ ok: boolean; item?: unknown }> {
+  return req("/api/world/pickup", { method: "POST", body: JSON.stringify({ lootId }) });
+}
+
+export function worldDrop(payload: {
+  lat: number;
+  lon: number;
+  item: unknown;
+}): Promise<{ ok: boolean; id?: string }> {
+  return req("/api/world/drop", { method: "POST", body: JSON.stringify(payload) });
 }
