@@ -2,6 +2,13 @@ import * as THREE from "three";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { Sky } from "three/examples/jsm/objects/Sky.js";
 import { ELEMENT_COLORS } from "../shared/elements";
+import {
+  ensureOsmUrban,
+  getUrbanBuildings,
+  getUrbanRoads,
+  urbanCoverage,
+  urbanEpochId,
+} from "../shared/osmUrban";
 import { hubsWithin, loadTransportHubs } from "../shared/transport";
 import type { PeerPos } from "../shared/api";
 import type { CombatAnimKind } from "../shared/types";
@@ -558,6 +565,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   const PAINT_BUDGET = 10_000;
   const beginPaintGround = (ox: number, oz: number) => {
     ensureOsmWater(ox, oz, TILE);
+    ensureOsmUrban(ox, oz);
     ensureSat(ox, oz);
     paintJob = { ox, oz, i: 0, n: 2 ** satBox.z };
   };
@@ -585,7 +593,11 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       const tt = toT(lat, lon);
       gUv.setXY(i, (tt.xf - satBox.tx0) / satBox.tw, 1 - (tt.yf - satBox.ty0) / satBox.th);
       if (t.water) tint.copy(sandC).lerp(new THREE.Color(0x1a1610), Math.min(0.92, 0.35 + t.depth * 0.04));
-      else tint.setRGB(0.92, 0.92, 0.9);
+      else {
+        const u = urbanCoverage(wx, wz);
+        if (u > 0.05) tint.setRGB(0.42 + u * 0.12, 0.42 + u * 0.1, 0.44 + u * 0.08);
+        else tint.setRGB(0.92, 0.92, 0.9);
+      }
       gCol[i * 3] = tint.r;
       gCol[i * 3 + 1] = tint.g;
       gCol[i * 3 + 2] = tint.b;
@@ -801,6 +813,85 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   );
   ground.receiveShadow = true;
   scene.add(ground);
+
+  const MAX_URBAN_BUILD = 48;
+  const MAX_URBAN_ROAD = 64;
+  const buildWallMat = new THREE.MeshStandardMaterial({
+    color: 0xb8b0a4,
+    roughness: 0.88,
+    metalness: 0.04,
+    vertexColors: false,
+  });
+  const buildRoofMat = new THREE.MeshStandardMaterial({
+    color: 0x5a5550,
+    roughness: 0.78,
+    metalness: 0.06,
+  });
+  const roadMat = new THREE.MeshStandardMaterial({
+    color: 0x2e3034,
+    roughness: 0.95,
+    metalness: 0.02,
+  });
+  const buildWallIm = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), buildWallMat, MAX_URBAN_BUILD);
+  const buildRoofIm = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), buildRoofMat, MAX_URBAN_BUILD);
+  const roadIm = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), roadMat, MAX_URBAN_ROAD);
+  const buildColor = new THREE.InstancedBufferAttribute(new Float32Array(MAX_URBAN_BUILD * 3), 3);
+  buildWallIm.instanceColor = buildColor;
+  for (const m of [buildWallIm, buildRoofIm, roadIm]) {
+    m.castShadow = m === buildWallIm || m === buildRoofIm;
+    m.receiveShadow = true;
+    m.frustumCulled = false;
+    m.count = 0;
+    scene.add(m);
+  }
+  const urbanDummy = new THREE.Object3D();
+  let lastUrbanEpoch = -1;
+  const syncUrbanMeshes = () => {
+    const ep = urbanEpochId();
+    if (ep === lastUrbanEpoch) return;
+    lastUrbanEpoch = ep;
+    const buildings = getUrbanBuildings();
+    const roads = getUrbanRoads();
+    let nb = 0;
+    for (const b of buildings) {
+      if (nb >= MAX_URBAN_BUILD) break;
+      const th = sampleTerrain(b.x, b.z);
+      if (th.water) continue;
+      const wallH = Math.max(2.4, b.h);
+      urbanDummy.position.set(b.x, th.h + wallH * 0.5, b.z);
+      urbanDummy.rotation.set(0, b.yaw, 0);
+      urbanDummy.scale.set(b.w, wallH, b.d);
+      urbanDummy.updateMatrix();
+      buildWallIm.setMatrixAt(nb, urbanDummy.matrix);
+      const grey = 0.45 + b.tone * 0.35;
+      buildColor.setXYZ(nb, grey * 0.95, grey * 0.92, grey * 0.88);
+      urbanDummy.position.set(b.x, th.h + wallH + 0.12, b.z);
+      urbanDummy.scale.set(b.w * 1.04, 0.22, b.d * 1.04);
+      urbanDummy.updateMatrix();
+      buildRoofIm.setMatrixAt(nb, urbanDummy.matrix);
+      nb++;
+    }
+    buildWallIm.count = buildRoofIm.count = nb;
+    buildWallIm.instanceMatrix.needsUpdate = true;
+    buildRoofIm.instanceMatrix.needsUpdate = true;
+    buildColor.needsUpdate = true;
+
+    let nr = 0;
+    for (const r of roads) {
+      if (nr >= MAX_URBAN_ROAD) break;
+      const th = sampleTerrain(r.x, r.z);
+      if (th.water) continue;
+      urbanDummy.position.set(r.x, th.h + 0.04, r.z);
+      urbanDummy.rotation.set(0, r.yaw, 0);
+      urbanDummy.scale.set(r.width, 0.08, Math.max(0.4, r.len));
+      urbanDummy.updateMatrix();
+      roadIm.setMatrixAt(nr, urbanDummy.matrix);
+      nr++;
+    }
+    roadIm.count = nr;
+    roadIm.instanceMatrix.needsUpdate = true;
+  };
+
   const waterMat = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
@@ -1005,6 +1096,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         if (d2 > R * R) continue;
         const t = sampleTerrain(x, z);
         if (t.water) continue;
+        if (urbanCoverage(x, z) > 0.35) continue;
         const { lat } = gameToLatLon(x, z);
         const alat = Math.abs(lat);
         const eL = sampleTerrain(x - 4, z).h;
@@ -1337,7 +1429,9 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     const ox = Math.round(p.pos.x / 420) * 420;
     const oz = Math.round(p.pos.y / 420) * 420;
     const moved = (p.pos.x - scatterX) ** 2 + (p.pos.y - scatterZ) ** 2 > 1600;
-    if (ox !== terrainOx || oz !== terrainOz || terrainDirty()) {
+    ensureOsmUrban(p.pos.x, p.pos.y);
+    const urbanFresh = urbanEpochId() !== lastUrbanEpoch;
+    if (ox !== terrainOx || oz !== terrainOz || terrainDirty() || (urbanFresh && !paintJob)) {
       terrainOx = ox;
       terrainOz = oz;
       ground.position.set(ox, 0, oz);
@@ -1351,6 +1445,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       scatterAround(p.pos.x, p.pos.y);
     }
     tickSat(p.pos.x, p.pos.y);
+    syncUrbanMeshes();
 
     syncEquippedVisuals(world);
 
@@ -1723,6 +1818,9 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   function dispose(): void {
     for (const t of [texGrass, texRock, texSand, texSnow, texDirt, texTundra, satTex]) t.dispose();
     groundMat.dispose();
+    buildWallMat.dispose();
+    buildRoofMat.dispose();
+    roadMat.dispose();
     renderer.dispose();
     renderer.domElement.remove();
   }

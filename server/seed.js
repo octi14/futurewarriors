@@ -5,6 +5,7 @@ import { getDb } from "./db.js";
 const ACCOUNTS = [
   { username: "nelford", password: "1234" },
   { username: "totti", password: "1234" },
+  { username: "deplax", password: "1234" },
 ];
 
 async function main() {

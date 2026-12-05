@@ -1,8 +1,9 @@
 import { rarityT } from "../shared/rng";
-import { getTransportHubs } from "../shared/transport";
+import { getTransportHubs, TRAVEL_COST } from "../shared/transport";
 import { gameToLatLon, sampleTerrain } from "../shared/worldTerrain";
 import type { CoreStatId, EquipSlotId, ItemInstance, Rarity } from "../shared/types";
 import type { WorldState } from "../sim/world";
+import { confirmTravelDestination } from "../sim/world";
 import { ELEMENT_LABEL_ES, aggregateCombatElements } from "../shared/elements";
 import {
   BAG_COLS,
@@ -65,6 +66,7 @@ export function bindHud(handlers: {
   onDropEquip: (slot: EquipSlotId) => void;
   onBuyStat: (stat: CoreStatId) => void;
   onToggleMap: () => void;
+  onPickTravelHub?: (hubId: string) => void;
 }): {
   update: (world: WorldState, project: ProjectFn) => void;
   setPeers: (peers: PeerPos[]) => void;
@@ -138,6 +140,9 @@ export function bindHud(handlers: {
   const worldMapYou = document.getElementById("world-map-you")!;
   const worldMapHubs = document.getElementById("world-map-hubs")!;
   const worldMapPeers = document.getElementById("world-map-peers")!;
+  const worldMapRoute = document.getElementById("world-map-route") as unknown as SVGSVGElement;
+  const worldMapTitle = document.getElementById("world-map-title")!;
+  const worldMapHint = document.getElementById("world-map-hint")!;
   const geoPeers = document.getElementById("geo-peers")!;
   let peers: PeerPos[] = [];
   let wmZ = 4;
@@ -145,6 +150,7 @@ export function bindHud(handlers: {
   let wmLon = 0;
   let wmTileKey = "";
   let wmDrag: { x: number; y: number; lat: number; lon: number } | null = null;
+  let wmTravelFitKey = "";
   const nTiles = (z: number) => 2 ** z;
   const mercX = (lon: number, z: number) => ((lon + 180) / 360) * nTiles(z) * 256;
   const mercY = (lat: number, z: number) => {
@@ -158,7 +164,8 @@ export function bindHud(handlers: {
     const lat = (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / n))) * 180) / Math.PI;
     return { lat: Math.max(-85, Math.min(85, lat)), lon: wrapLon(lon) };
   };
-  const paintWorldMap = (playerLat: number, playerLon: number) => {
+  const paintWorldMap = (world: WorldState, playerLat: number, playerLon: number) => {
+    const travel = world.travel;
     const w = worldMapView.clientWidth || 1;
     const h = worldMapView.clientHeight || 1;
     const z = Math.max(2, Math.min(18, Math.round(wmZ)));
@@ -170,7 +177,8 @@ export function bindHud(handlers: {
     const ty0 = Math.floor(y0 / 256) - 1;
     const tx1 = Math.floor((x0 + w) / 256) + 1;
     const ty1 = Math.floor((y0 + h) / 256) + 1;
-    const key = `${z}:${tx0}:${ty0}:${tx1}:${ty1}:${Math.round(x0)}:${Math.round(y0)}`;
+    const pickKind = travel?.mode === "picking" ? travel.kind : null;
+    const key = `${z}:${tx0}:${ty0}:${tx1}:${ty1}:${Math.round(x0)}:${Math.round(y0)}:${pickKind ?? ""}:${travel?.from.id ?? ""}`;
     if (key !== wmTileKey) {
       wmTileKey = key;
       const n = nTiles(z);
@@ -183,30 +191,54 @@ export function bindHud(handlers: {
         }
       }
       worldMapTiles.innerHTML = html;
-      if (z < 5) {
+      if (z < 4 && !pickKind) {
         worldMapHubs.innerHTML = "";
       } else {
         let dots = "";
-        const pad = 8;
+        const pad = 10;
         for (const hub of getTransportHubs()) {
+          if (pickKind && hub.kind !== pickKind) continue;
           const hx = mercX(hub.lon, z) - x0;
           const hy = mercY(hub.lat, z) - y0;
           if (hx < -pad || hy < -pad || hx > w + pad || hy > h + pad) continue;
-          dots += `<div class="wm-hub ${hub.kind}" title="${hub.name}" style="left:${hx}px;top:${hy}px"></div>`;
+          const from = travel && hub.id === travel.from.id;
+          const pickable = !!pickKind && !from;
+          const cls = `wm-hub ${hub.kind}${from ? " from" : ""}${pickable ? " pickable" : ""}`;
+          const title = pickable ? `${hub.city} · ${TRAVEL_COST}🪙` : hub.name;
+          dots += `<div class="${cls}" data-hub="${hub.id}" title="${title}" style="left:${hx}px;top:${hy}px"></div>`;
         }
         worldMapHubs.innerHTML = dots;
       }
     }
-    const px = mercX(playerLon, z) - x0;
-    const py = mercY(playerLat, z) - y0;
+    let showLat = playerLat;
+    let showLon = playerLon;
+    if (travel?.mode === "inflight" && travel.to) {
+      const u = Math.min(1, travel.t / Math.max(0.05, travel.duration));
+      showLat = travel.from.lat + (travel.to.lat - travel.from.lat) * u;
+      showLon = travel.from.lon + (travel.to.lon - travel.from.lon) * u;
+      const x1 = mercX(travel.from.lon, z) - x0;
+      const y1 = mercY(travel.from.lat, z) - y0;
+      const x2 = mercX(travel.to.lon, z) - x0;
+      const y2 = mercY(travel.to.lat, z) - y0;
+      worldMapRoute.setAttribute("viewBox", `0 0 ${w} ${h}`);
+      worldMapRoute.innerHTML = `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#e8b84a" stroke-width="3" stroke-linecap="round" opacity="0.9"/><line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#fff6d0" stroke-width="1.2" stroke-dasharray="6 5" opacity="0.95"/>`;
+    } else if (travel?.mode === "picking") {
+      worldMapRoute.innerHTML = "";
+    } else {
+      worldMapRoute.innerHTML = "";
+    }
+    const px = mercX(showLon, z) - x0;
+    const py = mercY(showLat, z) - y0;
     worldMapYou.style.left = `${px}px`;
     worldMapYou.style.top = `${py}px`;
     let peerHtml = "";
-    for (const peer of peers) {
-      const hx = mercX(peer.lon, z) - x0;
-      const hy = mercY(peer.lat, z) - y0;
-      if (hx < -20 || hy < -20 || hx > w + 20 || hy > h + 20) continue;
-      peerHtml += `<div class="wm-peer" title="${peer.username}" style="left:${hx}px;top:${hy}px"><span>${peer.username}</span></div>`;
+    if (!travel) {
+      for (const peer of peers) {
+        const hx = mercX(peer.lon, z) - x0;
+        const hy = mercY(peer.lat, z) - y0;
+        if (hx < -20 || hy < -20 || hx > w + 20 || hy > h + 20) continue;
+        peerHtml += `<div class="wm-peer" title="${peer.username}" style="left:${hx}px;top:${hy}px"><span>${peer.username}</span></div>`;
+      }
     }
     worldMapPeers.innerHTML = peerHtml;
   };
@@ -230,6 +262,13 @@ export function bindHud(handlers: {
   document.getElementById("world-map-close")!.addEventListener("click", () => handlers.onToggleMap());
   document.getElementById("world-map-plus")!.addEventListener("click", () => zoomWorldMap(1));
   document.getElementById("world-map-minus")!.addEventListener("click", () => zoomWorldMap(-1));
+  worldMapHubs.addEventListener("click", (e) => {
+    const el = (e.target as HTMLElement).closest(".wm-hub.pickable") as HTMLElement | null;
+    if (!el?.dataset.hub) return;
+    e.stopPropagation();
+    e.preventDefault();
+    handlers.onPickTravelHub?.(el.dataset.hub);
+  });
   worldMapView.addEventListener(
     "wheel",
     (e) => {
@@ -240,6 +279,7 @@ export function bindHud(handlers: {
     { passive: false },
   );
   worldMapView.addEventListener("pointerdown", (e) => {
+    if ((e.target as HTMLElement).closest(".wm-hub.pickable")) return;
     wmDrag = { x: e.clientX, y: e.clientY, lat: wmLat, lon: wmLon };
     worldMapView.setPointerCapture(e.pointerId);
   });
@@ -634,6 +674,8 @@ export function bindHud(handlers: {
     compassRose.style.transform = `rotate(${(world.player.facing * 180) / Math.PI}deg)`;
     syncGeoMap(p.pos.x, p.pos.y, p.facing, document.body.classList.contains("fps"));
     const geo = gameToLatLon(p.pos.x, p.pos.y);
+    const travel = world.travel;
+    if (travel) world.mapOpen = true;
     if (world.mapOpen) {
       if (!worldMapEl.classList.contains("open")) {
         wmLat = geo.lat;
@@ -642,8 +684,50 @@ export function bindHud(handlers: {
         wmTileKey = "";
         worldMapEl.classList.add("open");
       }
-      paintWorldMap(geo.lat, geo.lon);
-    } else worldMapEl.classList.remove("open");
+      worldMapEl.classList.toggle("travel-pick", travel?.mode === "picking");
+      worldMapEl.classList.toggle("travel-lock", !!travel);
+      if (travel?.mode === "picking") {
+        worldMapTitle.textContent =
+          travel.kind === "airport" ? `Viaje aéreo · ${TRAVEL_COST}🪙` : `Viaje marítimo · ${TRAVEL_COST}🪙`;
+        worldMapHint.textContent = `Origen: ${travel.from.city} · tocá un hub destino · Esc cancela`;
+        const fitKey = `pick:${travel.from.id}`;
+        if (fitKey !== wmTravelFitKey) {
+          wmTravelFitKey = fitKey;
+          wmLat = travel.from.lat;
+          wmLon = travel.from.lon;
+          wmZ = 4;
+          wmTileKey = "";
+        }
+      } else if (travel?.mode === "inflight" && travel.to) {
+        const u = Math.min(1, travel.t / Math.max(0.05, travel.duration));
+        worldMapTitle.textContent =
+          travel.kind === "airport"
+            ? `En vuelo ${Math.round(u * 100)}%`
+            : `En travesía ${Math.round(u * 100)}%`;
+        worldMapHint.textContent = `${travel.from.city} → ${travel.to.city}`;
+        const fitKey = `fly:${travel.from.id}:${travel.to.id}`;
+        if (fitKey !== wmTravelFitKey) {
+          wmTravelFitKey = fitKey;
+          wmLat = (travel.from.lat + travel.to.lat) * 0.5;
+          wmLon = (travel.from.lon + travel.to.lon) * 0.5;
+          const span = Math.max(
+            Math.abs(travel.to.lat - travel.from.lat),
+            Math.abs(travel.to.lon - travel.from.lon) * 0.7,
+          );
+          wmZ = span > 40 ? 2 : span > 15 ? 3 : span > 5 ? 4 : 5;
+          wmTileKey = "";
+        }
+      } else {
+        worldMapTitle.textContent = "Planisferio";
+        worldMapHint.textContent = "Rueda o pellizco para zoom · arrastrar para mover · © OSM";
+        wmTravelFitKey = "";
+      }
+      paintWorldMap(world, geo.lat, geo.lon);
+    } else {
+      worldMapEl.classList.remove("open", "travel-pick", "travel-lock");
+      worldMapRoute.innerHTML = "";
+      wmTravelFitKey = "";
+    }
     hpFill.style.height = `${hpPct}%`;
     hpLabel.textContent = `${Math.ceil(p.hp)}/${p.maxHp}`;
     enFill.style.height = `${enPct}%`;

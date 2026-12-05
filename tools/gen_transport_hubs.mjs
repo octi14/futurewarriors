@@ -26,15 +26,17 @@ if (!fs.existsSync(path.join(tmp, "cities15000.txt"))) {
 }
 
 console.log("descargando puertos Natural Earth…");
-const portsGj = await (await fetch("https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_ports.geojson")).json();
+const portsGj = await (
+  await fetch("https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_ports.geojson")
+).json();
 const ports = portsGj.features.map((f) => {
   const [lon, lat] = f.geometry.coordinates;
   return { lat, lon, name: f.properties.name || f.properties.NAME || "Port" };
 });
 
 const lines = fs.readFileSync(path.join(tmp, "cities15000.txt"), "utf8").split("\n");
-const capitals = [];
-const big = [];
+/** @type {{ name: string, lat: number, lon: number, cc: string, pop: number, id: string, capital: boolean }[]} */
+const cities = [];
 for (const line of lines) {
   if (!line) continue;
   const p = line.split("\t");
@@ -45,10 +47,21 @@ for (const line of lines) {
   const cc = p[8];
   const pop = +p[14] || 0;
   if (!name || !cc || Number.isNaN(lat)) continue;
-  const row = { name, lat, lon, cc, pop, id: p[0] };
-  if (code === "PPLC") capitals.push(row);
-  if (pop >= 500_000) big.push(row);
+  cities.push({
+    name,
+    lat,
+    lon,
+    cc,
+    pop,
+    id: p[0],
+    capital: code === "PPLC",
+  });
 }
+
+cities.sort((a, b) => {
+  if (a.capital !== b.capital) return a.capital ? -1 : 1;
+  return b.pop - a.pop;
+});
 
 const hash = (s) => {
   let h = 0;
@@ -61,14 +74,20 @@ const offset = (city, lat, lon) => {
   return { lat: lat + Math.cos(u) * 0.038, lon: lon + Math.sin(u) * 0.048 };
 };
 
+const MIN_AP_KM = 50;
 const seen = new Set();
 const hubs = [];
+const airports = [];
+
 const addAp = (city, cc, lat, lon, capital) => {
   const key = `ap:${cc}:${city.toLowerCase()}`;
-  if (seen.has(key)) return;
+  if (seen.has(key)) return false;
+  for (const a of airports) {
+    if (hav(lat, lon, a.lat, a.lon) < MIN_AP_KM) return false;
+  }
   seen.add(key);
   const o = offset(city + cc, lat, lon);
-  hubs.push({
+  const hub = {
     id: key,
     kind: "airport",
     name: `${city} Airport`,
@@ -77,13 +96,15 @@ const addAp = (city, cc, lat, lon, capital) => {
     lat: +o.lat.toFixed(4),
     lon: +o.lon.toFixed(4),
     capital: !!capital,
-  });
+  };
+  hubs.push(hub);
+  airports.push({ lat: hub.lat, lon: hub.lon });
+  return true;
 };
 
-for (const c of capitals) addAp(c.name, c.cc, c.lat, c.lon, true);
-for (const c of big) addAp(c.name, c.cc, c.lat, c.lon, false);
+for (const c of cities) addAp(c.name, c.cc, c.lat, c.lon, c.capital);
 
-for (const c of capitals) {
+for (const c of cities.filter((x) => x.capital)) {
   let best = null;
   let bestD = 28;
   for (const p of ports) {

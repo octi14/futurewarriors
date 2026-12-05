@@ -7,6 +7,9 @@ import {
   dropFromEquip,
   equipFromBag,
   moveBagItemTo,
+  cancelTravelPick,
+  confirmTravelDestination,
+  isTravelLocked,
   pickupNearest,
   setBlocking,
   stepWorld,
@@ -15,6 +18,7 @@ import {
   toggleFlashlight,
   toggleWorldMap,
   tryAttack,
+  tryStartTravel,
   unequipSlot,
   type InputState,
   type WorldState,
@@ -137,12 +141,20 @@ const hud = bindHud({
     markInventoryDirty();
   },
   onBuyStat: (stat) => {
+    if (isTravelLocked(world)) return;
     buyStat(world, stat);
     markInventoryDirty();
   },
   onToggleMap: () => {
+    if (isTravelLocked(world)) return;
     toggleWorldMap(world);
     syncLookLock();
+  },
+  onPickTravelHub: (hubId) => {
+    if (confirmTravelDestination(world, hubId)) {
+      markInventoryDirty();
+      syncLookLock();
+    }
   },
 });
 
@@ -177,7 +189,7 @@ function crouchHeld(): boolean {
   return keys.has("KeyX");
 }
 function uiOpen(): boolean {
-  return world.inventoryOpen || world.characterOpen || world.mapOpen;
+  return world.inventoryOpen || world.characterOpen || world.mapOpen || !!world.travel;
 }
 let lmbHeld = false;
 function doAttack(): void {
@@ -236,34 +248,54 @@ window.addEventListener("keydown", (e) => {
     if (!uiOpen()) jumpQueued = true;
   }
   if (e.code === "KeyE") {
+    if (isTravelLocked(world)) return;
+    if (tryStartTravel(world)) {
+      syncLookLock();
+      return;
+    }
     pickupNearest(world);
     markInventoryDirty();
   }
   if (e.code === "KeyI") {
     e.preventDefault();
+    if (isTravelLocked(world)) return;
     toggleInventory(world);
     syncLookLock();
   }
   if (e.code === "KeyC") {
     e.preventDefault();
+    if (isTravelLocked(world)) return;
     toggleCharacter(world);
     syncLookLock();
   }
   if (e.code === "KeyV") {
     e.preventDefault();
+    if (isTravelLocked(world)) return;
     toggleView();
   }
   if (e.code === "KeyL") {
     e.preventDefault();
+    if (isTravelLocked(world)) return;
     toggleFlashlight(world);
     setTorchUi();
   }
   if (e.code === "KeyM") {
     e.preventDefault();
+    if (isTravelLocked(world)) return;
     toggleWorldMap(world);
     syncLookLock();
   }
   if (e.code === "Escape") {
+    if (world.travel?.mode === "picking") {
+      e.preventDefault();
+      cancelTravelPick(world);
+      syncLookLock();
+      return;
+    }
+    if (world.travel?.mode === "inflight") {
+      e.preventDefault();
+      return;
+    }
     if (world.mapOpen || world.inventoryOpen || world.characterOpen) {
       e.preventDefault();
       if (world.mapOpen) toggleWorldMap(world);

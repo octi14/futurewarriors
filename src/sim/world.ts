@@ -1,6 +1,16 @@
 import { aggregateCombatElements } from "../shared/elements";
 import { createRandomLootItem, isDualWieldable } from "../shared/gear";
-import { sampleTerrain } from "../shared/worldTerrain";
+import { resolveUrbanCollision } from "../shared/osmUrban";
+import {
+  getHubById,
+  haversineKm,
+  nearestHub,
+  TRAVEL_COST,
+  travelDurationSec,
+  type TransportHub,
+  type TransportKind,
+} from "../shared/transport";
+import { latLonToGame, sampleTerrain } from "../shared/worldTerrain";
 import { getBagItem, moveBagItem, removeBagItem, tryPlaceItem } from "./bag";
 import { netReportDrop, netShared, netTryPickup, queueAiHit } from "./netWorld";
 import type {
@@ -26,6 +36,15 @@ import type {
   Vec2,
   WorldConfig,
 } from "../shared/types";
+
+export type TravelState = {
+  mode: "picking" | "inflight";
+  kind: TransportKind;
+  from: TransportHub;
+  to: TransportHub | null;
+  t: number;
+  duration: number;
+};
 
 export { BAG_COLS, BAG_ROWS } from "./bag";
 
@@ -114,6 +133,8 @@ export type WorldState = {
   /** Panel de personaje / compra de stats (tecla C) */
   characterOpen: boolean;
   mapOpen: boolean;
+  /** Viaje on-demand por hub (avión/barco simbólico). */
+  travel: TravelState | null;
   flashlightOn: boolean;
   loot: LootDrop[];
   coinDrops: CoinDrop[];
@@ -266,6 +287,7 @@ export function createWorld(config: WorldConfig = { mapSize: 180, aiCount: 8, bu
     inventoryOpen: false,
     characterOpen: false,
     mapOpen: false,
+    travel: null,
     flashlightOn: false,
     loot: [],
     coinDrops: [],
@@ -494,11 +516,99 @@ export function toggleFlashlight(world: WorldState): void {
 }
 
 export function toggleWorldMap(world: WorldState): void {
+  if (world.travel) return;
   world.mapOpen = !world.mapOpen;
   if (world.mapOpen) {
     world.inventoryOpen = false;
     world.characterOpen = false;
   }
+}
+
+export function isTravelLocked(world: WorldState): boolean {
+  return !!world.travel;
+}
+
+/** E cerca de hub: abre mapa para elegir destino (no programa viajes). */
+export function tryStartTravel(world: WorldState): boolean {
+  if (!world.player.alive || !world.spawned || world.travel) return false;
+  const near = nearestHub(world.player.pos.x, world.player.pos.y);
+  if (!near) return false;
+  if (world.coins < TRAVEL_COST) {
+    setToast(world, `Viaje: ${TRAVEL_COST} monedas`);
+    return true;
+  }
+  world.inventoryOpen = false;
+  world.characterOpen = false;
+  world.mapOpen = true;
+  world.travel = {
+    mode: "picking",
+    kind: near.hub.kind,
+    from: near.hub,
+    to: null,
+    t: 0,
+    duration: 1,
+  };
+  setToast(
+    world,
+    near.hub.kind === "airport"
+      ? `Elegí aeropuerto destino · ${TRAVEL_COST}🪙`
+      : `Elegí puerto destino · ${TRAVEL_COST}🪙`,
+  );
+  return true;
+}
+
+export function cancelTravelPick(world: WorldState): void {
+  if (!world.travel || world.travel.mode !== "picking") return;
+  world.travel = null;
+  world.mapOpen = false;
+  setToast(world, "Viaje cancelado");
+}
+
+export function confirmTravelDestination(world: WorldState, hubId: string): boolean {
+  const tr = world.travel;
+  if (!tr || tr.mode !== "picking") return false;
+  const dest = getHubById(hubId);
+  if (!dest || dest.kind !== tr.kind || dest.id === tr.from.id) {
+    setToast(world, "Destino inválido");
+    return false;
+  }
+  if (world.coins < TRAVEL_COST) {
+    setToast(world, `Necesitás ${TRAVEL_COST} monedas`);
+    world.travel = null;
+    world.mapOpen = false;
+    return false;
+  }
+  world.coins -= TRAVEL_COST;
+  const km = haversineKm(tr.from.lat, tr.from.lon, dest.lat, dest.lon);
+  tr.to = dest;
+  tr.mode = "inflight";
+  tr.t = 0;
+  tr.duration = travelDurationSec(tr.kind, km);
+  world.mapOpen = true;
+  setToast(
+    world,
+    tr.kind === "airport" ? `Despegue → ${dest.city}` : `Zarpe → ${dest.city}`,
+  );
+  return true;
+}
+
+export function tickTravel(world: WorldState, dt: number): void {
+  const tr = world.travel;
+  if (!tr || tr.mode !== "inflight" || !tr.to) return;
+  tr.t += dt;
+  const u = Math.min(1, tr.t / Math.max(0.05, tr.duration));
+  if (u < 1) return;
+  const dest = tr.to;
+  const gp = latLonToGame(dest.lat, dest.lon);
+  world.player.pos.x = gp.x;
+  world.player.pos.y = gp.z;
+  world.player.height = 0;
+  world.player.velY = 0;
+  world.player.moving = false;
+  world.player.running = false;
+  world.travel = null;
+  world.mapOpen = false;
+  setToast(world, `Llegaste a ${dest.city}`);
 }
 
 function tryAddItem(world: WorldState, item: ItemInstance): boolean {
@@ -1329,6 +1439,7 @@ function updateAi(world: WorldState, dt: number): void {
       const step = ai.speed * dt * (prey ? 1 : 0.55);
       ai.pos.x += (tx / d) * step;
       ai.pos.y += (ty / d) * step;
+      resolveUrbanCollision(ai.pos, 0.35);
       ai.walkPhase += (step / STRIDE_LENGTH) * Math.PI;
       ai.moving = true;
       clampToMap(ai.pos, world.config.mapSize);
@@ -1368,6 +1479,14 @@ export function stepWorld(world: WorldState, dt: number, input: InputState): voi
   if (world.toastTimer > 0) {
     world.toastTimer -= dt;
     if (world.toastTimer <= 0) world.toast = null;
+  }
+
+  tickTravel(world, dt);
+  if (world.travel?.mode === "inflight") {
+    world.player.moving = false;
+    world.player.running = false;
+    world.blocking = false;
+    return;
   }
 
   const player = world.player;
@@ -1454,6 +1573,7 @@ export function stepWorld(world: WorldState, dt: number, input: InputState): voi
       const step = player.speed * sprintMult * crouchMult * dt;
       player.pos.x += nx * step;
       player.pos.y += ny * step;
+      resolveUrbanCollision(player.pos, player.crouching ? 0.32 : 0.4);
       player.walkPhase += (step / STRIDE_LENGTH) * Math.PI;
       clampToMap(player.pos, world.config.mapSize);
       if (player.running) {
