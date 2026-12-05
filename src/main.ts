@@ -312,16 +312,19 @@ window.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") persistNow();
 });
 window.addEventListener("resize", () => render.resize());
-setInterval(persistNow, 20000);
-setInterval(() => {
+function syncPeers(): void {
   if (!getToken()) return;
   void fetchPeers()
-    .then((r) => hud.setPeers(r.peers ?? []))
+    .then((r) => {
+      const peers = r.peers ?? [];
+      hud.setPeers(peers);
+      render.setPeers(peers);
+    })
     .catch(() => {});
-}, 5000);
-void fetchPeers()
-  .then((r) => hud.setPeers(r.peers ?? []))
-  .catch(() => {});
+}
+setInterval(persistNow, 2500);
+setInterval(syncPeers, 2000);
+syncPeers();
 
 function readInput(): InputState {
   let moveX = 0;

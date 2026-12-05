@@ -3,7 +3,8 @@ import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment
 import { Sky } from "three/examples/jsm/objects/Sky.js";
 import { ELEMENT_COLORS } from "../shared/elements";
 import { hubsWithin, loadTransportHubs } from "../shared/transport";
-import { ensureOsmWater, gameToLatLon, sampleTerrain, terrainDirty, waterProximity } from "../shared/worldTerrain";
+import type { PeerPos } from "../shared/api";
+import { ensureOsmWater, gameToLatLon, latLonToGame, sampleTerrain, terrainDirty, waterProximity } from "../shared/worldTerrain";
 import { tickWaterAudio } from "./waterAudio";
 import { moonDir, raDecToHoriz, sunDir } from "../shared/solar";
 import { STAR_CATALOG } from "../shared/starCatalog";
@@ -42,6 +43,7 @@ export type RenderHandles = {
   isFirstPerson: () => boolean;
   addPitch: (delta: number) => void;
   pitch: () => number;
+  setPeers: (peers: PeerPos[]) => void;
 };
 
 /** Caída al suelo con rebote corto. startY → groundY. */
@@ -392,9 +394,11 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     const y0 = Math.max(0, Math.floor(y));
     const ww = Math.max(1, Math.min(satCnv.width - x0, Math.ceil(w + 1)));
     const hh = Math.max(1, Math.min(satCnv.height - y0, Math.ceil(h + 1)));
+    // Submuestreo para no trabar el main thread en atlases grandes.
+    if (ww * hh > 180_000) return;
     const im = ctx.getImageData(x0, y0, ww, hh);
     const d = im.data;
-    for (let i = 0; i < d.length; i += 4) {
+    for (let i = 0; i < d.length; i += 16) {
       const r = d[i]!;
       const g = d[i + 1]!;
       const b = d[i + 2]!;
@@ -403,7 +407,6 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       let tr: number;
       let tg: number;
       let tb: number;
-      // Nieve solo si es muy brillante y casi gris (evita techos/nubes/roca clara).
       if (lum > 220 && sat < 28) {
         tr = 232;
         tg = 238;
@@ -526,7 +529,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     satDone.clear();
     satQueue = [];
     satBox = { tx0, ty0, tw: tx1 - tx0 + 1, th: ty1 - ty0 + 1, z };
-    satCnv.width = satCnv.height = 4096;
+    satCnv.width = satCnv.height = 2048;
     const ctx = satCnv.getContext("2d");
     if (ctx) {
       ctx.fillStyle = "#3a4a28";
@@ -547,17 +550,24 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       satTexDirty = false;
     }
   };
-  const paintGround = (ox: number, oz: number) => {
+  let paintJob: { ox: number; oz: number; i: number; n: number } | null = null;
+  const PAINT_BUDGET = 10_000;
+  const beginPaintGround = (ox: number, oz: number) => {
     ensureOsmWater(ox, oz, TILE);
     ensureSat(ox, oz);
-    const n = 2 ** satBox.z;
+    paintJob = { ox, oz, i: 0, n: 2 ** satBox.z };
+  };
+  const tickPaintGround = () => {
+    if (!paintJob) return;
+    const { ox, oz, n } = paintJob;
     const toT = (lat: number, lon: number) => {
       const xf = ((lon + 180) / 360) * n;
       const r = (lat * Math.PI) / 180;
       const yf = ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n;
       return { xf, yf };
     };
-    for (let i = 0; i < gPos.count; i++) {
+    const end = Math.min(gPos.count, paintJob.i + PAINT_BUDGET);
+    for (let i = paintJob.i; i < end; i++) {
       const wx = ox + gPos.getX(i);
       const wz = oz + gPos.getZ(i);
       const t = sampleTerrain(wx, wz);
@@ -569,11 +579,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       wDepth[i] = t.water ? Math.max(0.4, t.surface - t.h) : 0;
       const { lat, lon } = gameToLatLon(wx, wz);
       const tt = toT(lat, lon);
-      gUv.setXY(
-        i,
-        (tt.xf - satBox.tx0) / satBox.tw,
-        1 - (tt.yf - satBox.ty0) / satBox.th,
-      );
+      gUv.setXY(i, (tt.xf - satBox.tx0) / satBox.tw, 1 - (tt.yf - satBox.ty0) / satBox.th);
       if (t.water) tint.copy(sandC).lerp(new THREE.Color(0x1a1610), Math.min(0.92, 0.35 + t.depth * 0.04));
       else tint.setRGB(0.92, 0.92, 0.9);
       gCol[i * 3] = tint.r;
@@ -581,20 +587,25 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       gCol[i * 3 + 2] = tint.b;
       gElev[i] = t.elev;
     }
-    gPos.needsUpdate = true;
-    wPos.needsUpdate = true;
-    (waterGeo.attributes.flow as THREE.BufferAttribute).needsUpdate = true;
-    (waterGeo.attributes.wet as THREE.BufferAttribute).needsUpdate = true;
-    (waterGeo.attributes.depth as THREE.BufferAttribute).needsUpdate = true;
-    gUv.needsUpdate = true;
-    (groundGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
-    (groundGeo.attributes.elev as THREE.BufferAttribute).needsUpdate = true;
-    groundGeo.computeVertexNormals();
-    waterGeo.computeVertexNormals();
+    paintJob.i = end;
+    if (end >= gPos.count) {
+      paintJob = null;
+      gPos.needsUpdate = true;
+      wPos.needsUpdate = true;
+      (waterGeo.attributes.flow as THREE.BufferAttribute).needsUpdate = true;
+      (waterGeo.attributes.wet as THREE.BufferAttribute).needsUpdate = true;
+      (waterGeo.attributes.depth as THREE.BufferAttribute).needsUpdate = true;
+      gUv.needsUpdate = true;
+      (groundGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
+      (groundGeo.attributes.elev as THREE.BufferAttribute).needsUpdate = true;
+      groundGeo.computeVertexNormals();
+      waterGeo.computeVertexNormals();
+    }
   };
   groundGeo.setAttribute("color", new THREE.BufferAttribute(gCol, 3));
   groundGeo.setAttribute("elev", new THREE.BufferAttribute(gElev, 1));
-  paintGround(0, 0);
+  beginPaintGround(0, 0);
+  while (paintJob) tickPaintGround();
 
   const makeMatTex = (
     kind: "grass" | "rock" | "sand" | "snow" | "dirt" | "tundra",
@@ -1098,6 +1109,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     h.root.visible = true;
     h.root.rotation.x = 0;
     h.update(0, 0, false, 0, false, 0, 1);
+    if (!h.root.parent) scene.add(h.root);
     return h;
   }
   function releaseLookalike(h: AiBodyHandle): void {
@@ -1106,6 +1118,12 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     h.root.rotation.x = 0;
     h.update(0, 0, false, 0, false, 0, 1);
     lookalikePool.push(h);
+  }
+
+  let peersList: PeerPos[] = [];
+  const peerMeshes = new Map<string, AiBodyHandle>();
+  function setPeers(peers: PeerPos[]): void {
+    peersList = peers;
   }
 
   let equipMeshes: EquipMeshes = emptyEquipMeshes();
@@ -1301,9 +1319,12 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       terrainOz = oz;
       ground.position.set(ox, 0, oz);
       waterMesh.position.set(ox, 0, oz);
-      paintGround(ox, oz);
-      if (moved || performance.now() - lastScatterAt > 1200) scatterAround(p.pos.x, p.pos.y);
-    } else if (moved) {
+      beginPaintGround(ox, oz);
+    } else if (moved && !paintJob && performance.now() - lastScatterAt > 1800) {
+      scatterAround(p.pos.x, p.pos.y);
+    }
+    tickPaintGround();
+    if (!paintJob && (moved || performance.now() - lastScatterAt > 2200)) {
       scatterAround(p.pos.x, p.pos.y);
     }
     tickSat(p.pos.x, p.pos.y);
@@ -1462,7 +1483,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
 
     const presentIds = new Set<string>();
     for (const ai of world.ais) {
-      const show = ai.alive || ai.deathTimer > 0;
+      const show = world.spawned && (ai.alive || ai.deathTimer > 0);
       if (!show) continue;
       presentIds.add(ai.id);
       const body = ensureAi(ai.id, ai.role !== "hunter");
@@ -1477,6 +1498,31 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       const fade =
         ai.alive || ai.deathTimer > 1.15 ? 1 : Math.max(0, ai.deathTimer / 1.15);
       body.update(dt, ai.walkPhase, ai.moving && ai.alive, swingU, ai.hurtTimer > 0, deathU, fade);
+    }
+
+    const peerSeen = new Set<string>();
+    if (world.spawned) {
+      for (const peer of peersList) {
+        if (!Number.isFinite(peer.lat) || !Number.isFinite(peer.lon)) continue;
+        peerSeen.add(peer.username);
+        let body = peerMeshes.get(peer.username);
+        if (!body) {
+          body = acquireLookalike();
+          peerMeshes.set(peer.username, body);
+        }
+        const gp = latLonToGame(peer.lat, peer.lon);
+        const gh = sampleTerrain(gp.x, gp.z).h;
+        body.root.visible = true;
+        body.root.position.set(gp.x, gh, gp.z);
+        body.root.rotation.y = Math.PI;
+        body.update(dt, world.time * 2.2, false, 0, false, 0, 1);
+      }
+    }
+    for (const [name, body] of peerMeshes) {
+      if (!peerSeen.has(name)) {
+        releaseLookalike(body);
+        peerMeshes.delete(name);
+      }
     }
     for (const [id, body] of aiMeshes) {
       if (!presentIds.has(id)) {
@@ -1628,5 +1674,6 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     isFirstPerson: () => firstPerson,
     addPitch,
     pitch: () => fpPitch,
+    setPeers,
   };
 }
