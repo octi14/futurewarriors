@@ -3,7 +3,9 @@ import { gameToLatLon, latLonToGame } from "../shared/worldTerrain";
 import type { NetAi, NetLoot } from "../shared/api";
 import { worldDrop, worldHit, worldPickup } from "../shared/api";
 import type { Actor, ItemInstance, LootDrop, Vec2 } from "../shared/types";
-import { AI_CORPSE_TIME, type WorldState } from "./world";
+import type { WorldState } from "./world";
+
+const AI_CORPSE_TIME = 3.2;
 
 type AiSmooth = {
   x: number;

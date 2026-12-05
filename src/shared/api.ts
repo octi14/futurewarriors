@@ -34,9 +34,17 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (!headers.has("Content-Type") && init.body) headers.set("Content-Type", "application/json");
   const token = getToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(`${apiBase()}${path}`, { ...init, headers });
+  let res: Response;
+  try {
+    res = await fetch(`${apiBase()}${path}`, { ...init, headers });
+  } catch {
+    throw new Error("API no responde — ¿está corriendo el server?");
+  }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+  if (!res.ok) {
+    const msg = (data as { error?: string }).error;
+    throw new Error(msg || (res.status === 500 ? "API error 500 — revisá el server" : `HTTP ${res.status}`));
+  }
   return data as T;
 }
 
