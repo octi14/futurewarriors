@@ -67,6 +67,7 @@ export function bindHud(handlers: {
   onToggleMap: () => void;
 }): {
   update: (world: WorldState, project: ProjectFn) => void;
+  setPeers: (peers: PeerPos[]) => void;
 } {
   const hpFill = document.getElementById("hp-fill")!;
   const hpLabel = document.getElementById("hp-label")!;
