@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import {
+  applyGearToPlayer,
   buyStat,
   createWorld,
   dropFromBag,
@@ -16,22 +17,97 @@ import {
   tryAttack,
   unequipSlot,
   type InputState,
+  type WorldState,
 } from "./sim/world";
 import { createRenderer } from "./render/scene";
 import { bindHud } from "./render/hud";
-import { pickFixedOrigin, pickRandomLandOrigin, terrainBusy } from "./shared/worldTerrain";
+import {
+  gameToLatLon,
+  pickFixedOrigin,
+  pickRandomLandOrigin,
+  terrainBusy,
+} from "./shared/worldTerrain";
 import { unlockWaterAudio } from "./render/waterAudio";
+import {
+  getToken,
+  login,
+  savePlayer,
+  setToken,
+  type PlayerInventorySave,
+  type PlayerUser,
+} from "./shared/api";
+import type { BagPlacement, CoreStats, Equipment } from "./shared/types";
 
 const app = document.getElementById("app")!;
 const SPAWN_MODE_KEY = "fw.spawn.mode";
+
+function waitLogin(): Promise<PlayerUser> {
+  return new Promise((resolve) => {
+    const form = document.getElementById("login-form") as HTMLFormElement;
+    const errEl = document.getElementById("login-error")!;
+    const userEl = document.getElementById("login-user") as HTMLInputElement;
+    const passEl = document.getElementById("login-pass") as HTMLInputElement;
+    document.body.classList.add("login");
+    document.body.classList.remove("boot");
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      errEl.textContent = "";
+      try {
+        const res = await login(userEl.value.trim(), passEl.value);
+        setToken(res.token);
+        document.body.classList.remove("login");
+        document.body.classList.add("boot");
+        resolve(res.user);
+      } catch (err) {
+        errEl.textContent = err instanceof Error ? err.message : "Error de login";
+      }
+    });
+  });
+}
+
+function applyInventory(world: WorldState, inv: PlayerInventorySave | undefined): void {
+  if (!inv) return;
+  if (typeof inv.coins === "number") world.coins = inv.coins;
+  if (inv.equipment && typeof inv.equipment === "object") {
+    world.equipment = inv.equipment as Equipment;
+  }
+  if (Array.isArray(inv.bag)) world.bag = inv.bag as BagPlacement[];
+  if (inv.core && typeof inv.core === "object") {
+    world.player.core = inv.core as CoreStats;
+  }
+  if (inv.uniqueDropCounts && typeof inv.uniqueDropCounts === "object") {
+    world.uniqueDropCounts = inv.uniqueDropCounts as Record<string, number>;
+  }
+  applyGearToPlayer(world);
+}
+
+function snapshotInventory(world: WorldState): PlayerInventorySave {
+  return {
+    coins: world.coins,
+    equipment: world.equipment,
+    bag: world.bag,
+    core: world.player.core,
+    uniqueDropCounts: world.uniqueDropCounts,
+  };
+}
+
+const user = await waitLogin();
+void getToken();
+
 const spawnMode = localStorage.getItem(SPAWN_MODE_KEY);
 if (spawnMode === "andes-once") {
   localStorage.removeItem(SPAWN_MODE_KEY);
   await pickFixedOrigin(-32.95, -70.2);
+} else if (user.lat != null && user.lon != null && Number.isFinite(user.lat) && Number.isFinite(user.lon)) {
+  await pickFixedOrigin(user.lat, user.lon);
 } else {
   await pickRandomLandOrigin();
 }
+
 const world = createWorld({ mapSize: 80, aiCount: 1, bugCount: 4 });
+applyInventory(world, user.inventory);
+
 const hud = bindHud({
   onEquipBag: (id) => equipFromBag(world, id),
   onMoveBag: (id, x, y) => moveBagItemTo(world, id, x, y),
@@ -83,6 +159,13 @@ function doAttack(): void {
   if (uiOpen()) return;
   tryAttack(world, { sprintHeld: sprintHeld() });
 }
+
+function persistNow(): void {
+  if (!getToken() || !world.spawned) return;
+  const { lat, lon } = gameToLatLon(world.player.pos.x, world.player.pos.y);
+  void savePlayer({ lat, lon, inventory: snapshotInventory(world) }).catch(() => {});
+}
+
 window.addEventListener("keydown", (e) => {
   unlockWaterAudio();
   keys.add(e.code);
@@ -161,6 +244,7 @@ torchBtn.addEventListener("click", (e) => {
 });
 andesBtn?.addEventListener("click", (e) => {
   e.stopPropagation();
+  persistNow();
   localStorage.setItem(SPAWN_MODE_KEY, "andes-once");
   location.reload();
 });
@@ -170,7 +254,7 @@ window.addEventListener("pointerdown", (e) => {
   unlockWaterAudio();
   if (uiOpen() || document.pointerLockElement) return;
   const t = e.target as HTMLElement;
-  if (t.closest("#inv, #char, #help, #combat-hud, #view-btn, #torch-btn, #spawn-andes-btn, #geo-map, #world-map")) return;
+  if (t.closest("#inv, #char, #help, #combat-hud, #view-btn, #torch-btn, #spawn-andes-btn, #geo-map, #world-map, #login")) return;
   lookPointer = e.pointerId;
 });
 window.addEventListener("pointermove", (e) => {
@@ -195,12 +279,8 @@ window.addEventListener("mousemove", (e) => {
 });
 window.addEventListener("mousedown", (e) => {
   const t = e.target as HTMLElement;
-  if (t.closest("#inv, #char, #help, #combat-hud, #view-btn, #torch-btn, #spawn-andes-btn, #geo-map, #world-map")) return;
-  if (
-    !uiOpen() &&
-    !document.pointerLockElement &&
-    matchMedia("(pointer: fine)").matches
-  ) {
+  if (t.closest("#inv, #char, #help, #combat-hud, #view-btn, #torch-btn, #spawn-andes-btn, #geo-map, #world-map, #login")) return;
+  if (!uiOpen() && !document.pointerLockElement && matchMedia("(pointer: fine)").matches) {
     render.renderer.domElement.requestPointerLock();
   }
   if (e.button === 0) {
@@ -220,8 +300,14 @@ window.addEventListener("contextmenu", (e) => e.preventDefault());
 window.addEventListener("blur", () => {
   lmbHeld = false;
   setBlocking(world, false);
+  persistNow();
+});
+window.addEventListener("pagehide", () => persistNow());
+window.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") persistNow();
 });
 window.addEventListener("resize", () => render.resize());
+setInterval(persistNow, 20000);
 
 function readInput(): InputState {
   let moveX = 0;
@@ -272,6 +358,7 @@ const bootT0 = performance.now();
 function spawnPlayer(): void {
   world.spawned = true;
   document.body.classList.remove("boot");
+  persistNow();
 }
 function frame(now: number): void {
   const rawDt = (now - last) / 1000;

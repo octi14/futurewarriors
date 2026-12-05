@@ -1,5 +1,6 @@
 import { aggregateCombatElements } from "../shared/elements";
 import { createRandomLootItem, isDualWieldable } from "../shared/gear";
+import { sampleTerrain } from "../shared/worldTerrain";
 import { getBagItem, moveBagItem, removeBagItem, tryPlaceItem } from "./bag";
 import type {
   Actor,
@@ -68,6 +69,11 @@ export const AI_DEATH_ANIM = 0.9;
 export const AI_CORPSE_TIME = 3.2;
 const AI_KNOCKBACK = 1.35;
 const AI_RESPAWN_INTERVAL = 1;
+/** Anillo alrededor del jugador (mundo observable): no spawnear vacío lejos. */
+const AI_SPAWN_MIN = 16;
+const AI_SPAWN_MAX = 58;
+/** Más allá de esto, se despawnean (nadie los pelea). */
+const AI_DESPAWN_R = 95;
 
 /** Metros de juego por paso (una pierna). Un ciclo completo ≈ 2 zancadas. */
 export const STRIDE_LENGTH = 0.62;
@@ -244,22 +250,8 @@ export function createWorld(config: WorldConfig = { mapSize: 180, aiCount: 8, bu
     bleedDps: 0,
   };
 
+  // IA/bichos: se spawnean cerca de jugadores vivos (ver spawnRole), no en el mapa vacío.
   const ais: Actor[] = [];
-  const scatter = (n: number, role: "hunter" | "bug") => {
-    const half = config.mapSize * 0.42;
-    for (let i = 0; i < n; i++) {
-      let x = 0;
-      let y = 0;
-      for (let k = 0; k < 6; k++) {
-        x = (Math.random() * 2 - 1) * half;
-        y = (Math.random() * 2 - 1) * half;
-        if (Math.hypot(x, y) > 8) break;
-      }
-      ais.push(makeAi(vec(x, y), i % 5, role));
-    }
-  };
-  scatter(config.aiCount, "hunter");
-  scatter(config.bugCount, "bug");
 
   const equipment = emptyEquipment();
 
@@ -1193,17 +1185,34 @@ function resolveSlashHit(world: WorldState): void {
   } else if (dual) setToast(world, "Doble golpe!");
 }
 
-function spawnRole(world: WorldState, role: "hunter" | "bug"): void {
-  const half = world.config.mapSize * 0.45;
-  let x = 0;
-  let y = 0;
-  for (let n = 0; n < 8; n++) {
-    x = (Math.random() * 2 - 1) * half;
-    y = (Math.random() * 2 - 1) * half;
-    if (dist({ x, y }, world.player.pos) > 12) break;
+function spawnNearPlayers(world: WorldState): Vec2 | null {
+  if (!world.spawned || !world.player.alive) return null;
+  const anchors = [world.player.pos];
+  for (let n = 0; n < 14; n++) {
+    const a = anchors[Math.floor(Math.random() * anchors.length)]!;
+    const ang = Math.random() * Math.PI * 2;
+    const r = AI_SPAWN_MIN + Math.random() * (AI_SPAWN_MAX - AI_SPAWN_MIN);
+    const x = a.x + Math.cos(ang) * r;
+    const y = a.y + Math.sin(ang) * r;
+    if (sampleTerrain(x, y).water) continue;
+    let nearOk = false;
+    let tooClose = false;
+    for (const p of anchors) {
+      const d = dist({ x, y }, p);
+      if (d < AI_SPAWN_MIN * 0.85) tooClose = true;
+      if (d <= AI_SPAWN_MAX) nearOk = true;
+    }
+    if (tooClose || !nearOk) continue;
+    return vec(x, y);
   }
+  return null;
+}
+
+function spawnRole(world: WorldState, role: "hunter" | "bug"): void {
+  const pos = spawnNearPlayers(world);
+  if (!pos) return;
   const tier = role === "bug" ? Math.floor(Math.random() * 3) : 2 + Math.floor(Math.random() * 4);
-  world.ais.push(makeAi(vec(x, y), tier, role));
+  world.ais.push(makeAi(pos, tier, role));
 }
 
 function updateAi(world: WorldState, dt: number): void {
@@ -1217,8 +1226,13 @@ function updateAi(world: WorldState, dt: number): void {
     world.ais = world.ais.filter((a) => a.alive || a.deathTimer > 0);
   }
 
+  // Despawn lejos del área observable de jugadores.
+  if (world.player.alive) {
+    world.ais = world.ais.filter((a) => !a.alive || dist(a.pos, world.player.pos) <= AI_DESPAWN_R);
+  }
+
   world.aiSpawnTimer -= dt;
-  if (world.aiSpawnTimer <= 0) {
+  if (world.aiSpawnTimer <= 0 && world.spawned && world.player.alive) {
     world.aiSpawnTimer = AI_RESPAWN_INTERVAL * (0.7 + Math.random() * 0.6);
     const hunters = world.ais.filter((a) => a.alive && a.role === "hunter").length;
     const bugs = world.ais.filter((a) => a.alive && a.role !== "hunter").length;

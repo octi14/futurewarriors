@@ -4,7 +4,13 @@ import { defineConfig } from "vite";
 
 export default defineConfig({
   build: { target: "es2022" },
-  server: { port: 5173, open: true },
+  server: {
+    port: 5173,
+    open: true,
+    proxy: {
+      "/api": { target: "http://127.0.0.1:8787", changeOrigin: true },
+    },
+  },
   plugins: [
     {
       name: "fw-anims",

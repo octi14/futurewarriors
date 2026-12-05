@@ -12,6 +12,33 @@
       html, body { width: 100%; height: 100%; overflow: hidden; background: #1c1610; }
       #app { width: 100%; height: 100%; position: relative; }
       body.boot #hud { visibility: hidden; }
+      body.login #hud, body.login #boot { visibility: hidden; }
+      #login {
+        position: absolute; inset: 0; z-index: 50;
+        display: none; flex-direction: column; align-items: center; justify-content: center;
+        gap: 14px; padding: 24px max(16px, env(safe-area-inset-right)) 24px max(16px, env(safe-area-inset-left));
+        background: radial-gradient(ellipse at 50% 20%, #2a1c10 0%, #120e0a 55%, #0a0806 100%);
+        color: #e8dcc4;
+        font-family: "Cormorant Garamond", Palatino, Georgia, serif;
+        text-align: center;
+      }
+      body.login #login { display: flex; }
+      #login h1 { font-family: Cinzel, serif; font-size: clamp(22px, 6vw, 34px); letter-spacing: 0.08em; }
+      #login form {
+        width: min(92vw, 320px); display: flex; flex-direction: column; gap: 10px; text-align: left;
+      }
+      #login label { font-size: 13px; opacity: 0.8; }
+      #login input {
+        width: 100%; box-sizing: border-box; padding: 12px 14px; border-radius: 4px;
+        border: 1px solid rgba(196, 165, 116, 0.55); background: rgba(22, 16, 10, 0.92); color: #e8dcc4;
+        font: 500 16px/1.2 "Cormorant Garamond", Palatino, serif;
+      }
+      #login button[type=submit] {
+        margin-top: 6px; min-height: 48px; border-radius: 4px; cursor: pointer;
+        border: 1px solid rgba(196, 165, 116, 0.7); background: rgba(90, 58, 28, 0.95); color: #e8dcc4;
+        font: 700 15px/1 Cinzel, Palatino, serif;
+      }
+      #login-error { min-height: 1.2em; color: #e08070; font-size: 14px; }
       #boot {
         position: absolute; inset: 0; z-index: 40;
         display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -789,8 +816,20 @@
       .ai-hp > i { display: block; height: 100%; background: #8a3a2a; }
     </style>
   </head>
-  <body class="boot">
+  <body class="login">
     <div id="app">
+      <div id="login" aria-label="Login">
+        <h1>Future Warriors</h1>
+        <p>Entrá con tu cuenta</p>
+        <form id="login-form">
+          <label for="login-user">Usuario</label>
+          <input id="login-user" name="username" autocomplete="username" required />
+          <label for="login-pass">Contraseña</label>
+          <input id="login-pass" name="password" type="password" autocomplete="current-password" required />
+          <button type="submit">Entrar</button>
+        </form>
+        <div id="login-error" role="alert"></div>
+      </div>
       <div id="boot" aria-live="polite">
         <h1>Future Warriors</h1>
         <p>Cargando mundo…</p>
