@@ -137,9 +137,9 @@ export async function handleSave(req, res) {
     const $set = {
       lat,
       lon,
-      inventory: inventory ?? {},
       updatedAt: new Date(),
     };
+    if (inventory && typeof inventory === "object") $set.inventory = inventory;
     if (motion && typeof motion === "object") $set.motion = motion;
     await db.collection("users").updateOne(
       { username: user.sub },

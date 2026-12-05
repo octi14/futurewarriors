@@ -69,7 +69,7 @@ export type PeerMotion = {
 export function savePlayer(payload: {
   lat: number;
   lon: number;
-  inventory: PlayerInventorySave;
+  inventory?: PlayerInventorySave;
   motion?: PeerMotion;
 }): Promise<{ ok: boolean }> {
   return req("/api/player/save", { method: "POST", body: JSON.stringify(payload) });

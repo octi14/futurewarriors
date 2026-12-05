@@ -116,12 +116,30 @@ const world = createWorld({ mapSize: 80, aiCount: 0, bugCount: 4 });
 applyInventory(world, user.inventory);
 
 const hud = bindHud({
-  onEquipBag: (id) => equipFromBag(world, id),
-  onMoveBag: (id, x, y) => moveBagItemTo(world, id, x, y),
-  onUnequip: (slot) => unequipSlot(world, slot),
-  onDropBag: (id) => dropFromBag(world, id),
-  onDropEquip: (slot) => dropFromEquip(world, slot),
-  onBuyStat: (stat) => buyStat(world, stat),
+  onEquipBag: (id) => {
+    equipFromBag(world, id);
+    markInventoryDirty();
+  },
+  onMoveBag: (id, x, y) => {
+    moveBagItemTo(world, id, x, y);
+    markInventoryDirty();
+  },
+  onUnequip: (slot) => {
+    unequipSlot(world, slot);
+    markInventoryDirty();
+  },
+  onDropBag: (id) => {
+    dropFromBag(world, id);
+    markInventoryDirty();
+  },
+  onDropEquip: (slot) => {
+    dropFromEquip(world, slot);
+    markInventoryDirty();
+  },
+  onBuyStat: (stat) => {
+    buyStat(world, stat);
+    markInventoryDirty();
+  },
   onToggleMap: () => {
     toggleWorldMap(world);
     syncLookLock();
@@ -167,14 +185,22 @@ function doAttack(): void {
   tryAttack(world, { sprintHeld: sprintHeld() });
 }
 
-function persistNow(): void {
-  if (!getToken() || !world.spawned) return;
+let persistBusy = false;
+let syncBusy = false;
+let invDirty = true;
+let lastInvSave = 0;
+
+function persistNow(forceInv = false): void {
+  if (!getToken() || !world.spawned || persistBusy) return;
+  const now = performance.now();
+  const withInv = forceInv || invDirty || now - lastInvSave > 5000;
   const { lat, lon } = gameToLatLon(world.player.pos.x, world.player.pos.y);
   const p = world.player;
+  persistBusy = true;
   void savePlayer({
     lat,
     lon,
-    inventory: snapshotInventory(world),
+    ...(withInv ? { inventory: snapshotInventory(world) } : {}),
     motion: {
       facing: p.facing,
       moving: p.moving,
@@ -185,7 +211,21 @@ function persistNow(): void {
       slashVariant: world.slashVariant,
       blocking: world.blocking,
     },
-  }).catch(() => {});
+  })
+    .then(() => {
+      if (withInv) {
+        invDirty = false;
+        lastInvSave = performance.now();
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      persistBusy = false;
+    });
+}
+
+function markInventoryDirty(): void {
+  invDirty = true;
 }
 
 window.addEventListener("keydown", (e) => {
@@ -195,7 +235,10 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     if (!uiOpen()) jumpQueued = true;
   }
-  if (e.code === "KeyE") pickupNearest(world);
+  if (e.code === "KeyE") {
+    pickupNearest(world);
+    markInventoryDirty();
+  }
   if (e.code === "KeyI") {
     e.preventDefault();
     toggleInventory(world);
@@ -270,7 +313,7 @@ torchBtn.addEventListener("click", (e) => {
 });
 andesBtn?.addEventListener("click", (e) => {
   e.stopPropagation();
-  persistNow();
+  persistNow(true);
   localStorage.setItem(SPAWN_MODE_KEY, "andes-once");
   location.reload();
 });
@@ -326,15 +369,16 @@ window.addEventListener("contextmenu", (e) => e.preventDefault());
 window.addEventListener("blur", () => {
   lmbHeld = false;
   setBlocking(world, false);
-  persistNow();
+  persistNow(true);
 });
-window.addEventListener("pagehide", () => persistNow());
+window.addEventListener("pagehide", () => persistNow(true));
 window.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden") persistNow();
+  if (document.visibilityState === "hidden") persistNow(true);
 });
 window.addEventListener("resize", () => render.resize());
 function syncPeers(): void {
-  if (!getToken()) return;
+  if (!getToken() || syncBusy) return;
+  syncBusy = true;
   flushHits();
   void fetchPeers()
     .then((r) => {
@@ -343,11 +387,14 @@ function syncPeers(): void {
       render.setPeers(peers);
       applyNetSnapshot(world, r.ais ?? [], r.loot ?? [], r.damage ?? 0);
     })
-    .catch(() => {});
+    .catch(() => {})
+    .finally(() => {
+      syncBusy = false;
+    });
 }
 setNetShared(!!getToken());
-setInterval(persistNow, 50);
-setInterval(syncPeers, 50);
+setInterval(() => persistNow(false), 200);
+setInterval(syncPeers, 200);
 syncPeers();
 
 function readInput(): InputState {
@@ -399,7 +446,7 @@ const bootT0 = performance.now();
 function spawnPlayer(): void {
   world.spawned = true;
   document.body.classList.remove("boot");
-  persistNow();
+  persistNow(true);
 }
 function frame(now: number): void {
   const rawDt = (now - last) / 1000;
