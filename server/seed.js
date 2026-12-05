@@ -10,6 +10,7 @@ const ACCOUNTS = [
 async function main() {
   const db = await getDb();
   const users = db.collection("users");
+  await users.createIndex({ username: 1 }, { unique: true });
   for (const a of ACCOUNTS) {
     const hash = await bcrypt.hash(a.password, 10);
     await users.updateOne(

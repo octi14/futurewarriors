@@ -24,26 +24,26 @@ async function loadOnlinePlayers(db) {
 
 async function loadAndTickWorld(db) {
   const col = db.collection("world");
-  let doc = await col.findOne({ _id: "main" });
-  if (!doc) {
-    doc = emptyWorld();
-    await col.updateOne({ _id: "main" }, { $set: doc }, { upsert: true });
-  }
+  let doc = (await col.findOne({ _id: "main" })) || emptyWorld();
   const players = await loadOnlinePlayers(db);
   const next = tickSharedWorld(doc, players);
-  await col.updateOne(
-    { _id: "main" },
-    {
-      $set: {
-        ais: next.ais,
-        loot: next.loot,
-        spawnTimer: next.spawnTimer,
-        simAt: next.simAt,
-        pendingDmg: next.pendingDmg,
+  // Evitar write en cada poll si no pasó tiempo real de sim.
+  const prevSim = Number(doc.simAt) || 0;
+  if (next.simAt - prevSim >= 80) {
+    await col.updateOne(
+      { _id: "main" },
+      {
+        $set: {
+          ais: next.ais,
+          loot: next.loot,
+          spawnTimer: next.spawnTimer,
+          simAt: next.simAt,
+          pendingDmg: next.pendingDmg,
+        },
       },
-    },
-    { upsert: true },
-  );
+      { upsert: true },
+    );
+  }
   return next;
 }
 
@@ -94,7 +94,8 @@ export async function handleLogin(req, res) {
     res.status(200).json({ token, user: publicUser(doc) });
   } catch (e) {
     console.error(e);
-    res.status(500).json({ error: "login falló" });
+    const detail = e instanceof Error ? e.message : String(e);
+    res.status(500).json({ error: `login falló: ${detail}` });
   }
 }
 
