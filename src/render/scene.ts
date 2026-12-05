@@ -918,13 +918,13 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   const sandMat = new THREE.MeshStandardMaterial({ color: 0xc2a66a, roughness: 0.88 });
   const snowMat = new THREE.MeshStandardMaterial({ color: 0xe8eef4, roughness: 0.78 });
   const tundraMat = new THREE.MeshStandardMaterial({ color: 0x6e7458, roughness: 0.96, side: THREE.DoubleSide });
-  const MAX_TREE = 140;
-  const MAX_GRASS = 2200;
-  const MAX_DIRT = 280;
-  const MAX_SAND = 420;
-  const MAX_SNOW = 420;
-  const MAX_ROCK = 520;
-  const MAX_TUNDRA = 360;
+  const MAX_TREE = 36;
+  const MAX_GRASS = 160;
+  const MAX_DIRT = 40;
+  const MAX_SAND = 48;
+  const MAX_SNOW = 48;
+  const MAX_ROCK = 55;
+  const MAX_TUNDRA = 40;
   const treeTrunk = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.16, 0.28, 3.4, 5), woodMat, MAX_TREE);
   const treeCanopy = new THREE.InstancedMesh(new THREE.SphereGeometry(1.35, 5, 4), canopyMat, MAX_TREE);
   const grassGeo = new THREE.PlaneGeometry(0.22, 0.55);
@@ -937,8 +937,8 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   const tundraIm = new THREE.InstancedMesh(grassGeo, tundraMat, MAX_TUNDRA);
   for (const m of [treeTrunk, treeCanopy, grassIm, dirtIm, sandIm, snowIm, rockIm, tundraIm]) {
     m.frustumCulled = true;
-    m.castShadow = m === treeTrunk || m === rockIm;
-    m.receiveShadow = m === rockIm || m === dirtIm || m === sandIm || m === snowIm;
+    m.castShadow = m === treeTrunk;
+    m.receiveShadow = false;
     scene.add(m);
   }
   const scatterDummy = new THREE.Object3D();
@@ -976,76 +976,60 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     let nw = 0;
     let nr = 0;
     let ntu = 0;
-    const CELL = 3.2;
-    const R = 70;
+    const CELL = 9;
+    const R = 42;
     const cx0 = Math.floor((px - R) / CELL);
     const cx1 = Math.floor((px + R) / CELL);
     const cz0 = Math.floor((pz - R) / CELL);
     const cz1 = Math.floor((pz + R) / CELL);
     for (let cz = cz0; cz <= cz1; cz++) {
       for (let cx = cx0; cx <= cx1; cx++) {
-        const x = (cx + 0.12 + hash01(cx, 3.1) * 0.76) * CELL;
-        const z = (cz + 0.12 + hash01(cz, 4.7) * 0.76) * CELL;
+        const x = (cx + 0.18 + hash01(cx, 3.1) * 0.64) * CELL;
+        const z = (cz + 0.18 + hash01(cz, 4.7) * 0.64) * CELL;
         const d2 = (x - px) ** 2 + (z - pz) ** 2;
         if (d2 > R * R) continue;
         const t = sampleTerrain(x, z);
         if (t.water) continue;
         const { lat } = gameToLatLon(x, z);
         const alat = Math.abs(lat);
-        const eL = sampleTerrain(x - 2.5, z).h;
-        const eR = sampleTerrain(x + 2.5, z).h;
-        const eN = sampleTerrain(x, z - 2.5).h;
-        const eS = sampleTerrain(x, z + 2.5).h;
-        const slope = Math.min(1, Math.hypot(eR - eL, eS - eN) * 0.45);
+        const eL = sampleTerrain(x - 4, z).h;
+        const eR = sampleTerrain(x + 4, z).h;
+        const slope = Math.min(1, Math.abs(eR - eL) * 0.35);
         const snow = t.elev > 2800 || (t.elev > 2200 && alat > 40) || alat > 66;
-        const rock = !snow && slope > 0.35;
+        const rock = !snow && slope > 0.42;
         const sand = !snow && !rock && ((alat < 32 && t.elev < 900 && t.elev > 2) || (t.elev < 40 && t.elev > 1));
         const tundra = !snow && !rock && !sand && t.elev > 1400 && t.elev < 2600;
         const green = !snow && !rock && !sand && !tundra && t.elev > 2 && t.elev < 1900 && alat < 66;
         const h = hash01(cx * 1.17, cz * 0.93);
-        const near = d2 < 28 * 28;
-        if (green && h < 0.22 && nt < MAX_TREE && !near) {
-          const s = 0.85 + hash01(cx, 4.4) * 1.4;
+        if (green && h < 0.12 && nt < MAX_TREE) {
+          const s = 0.85 + hash01(cx, 4.4) * 1.2;
           const ry = hash01(cz, 5.2) * 6.3;
           setInst(treeTrunk, nt, x, t.h + 1.7 * s, z, s, ry);
           setInst(treeCanopy, nt, x, t.h + 3.5 * s, z, s, ry);
           nt++;
         }
-        if (green && ng < MAX_GRASS && (near ? h < 0.92 : h < 0.55)) {
-          setInst(grassIm, ng, x, t.h, z, 0.75 + hash01(cx, 9.2) * 1.35, hash01(cz, 3) * 6.28);
+        if (green && ng < MAX_GRASS && h < 0.28) {
+          setInst(grassIm, ng, x, t.h, z, 0.75 + hash01(cx, 9.2) * 1.1, hash01(cz, 3) * 6.28);
           ng++;
-          if (near && ng < MAX_GRASS) {
-            setInst(grassIm, ng, x + 0.18, t.h, z + 0.12, 0.7 + hash01(cz, 8) * 1.1, hash01(cx, 11) * 6.28);
-            ng++;
-          }
         }
-        if (tundra && ntu < MAX_TUNDRA && h < 0.7) {
-          setInst(tundraIm, ntu, x, t.h, z, 0.55 + hash01(cx, 21) * 0.9, hash01(cz, 22) * 6.28);
+        if (tundra && ntu < MAX_TUNDRA && h < 0.22) {
+          setInst(tundraIm, ntu, x, t.h, z, 0.55 + hash01(cx, 21) * 0.8, hash01(cz, 22) * 6.28);
           ntu++;
         }
-        if (sand && ns < MAX_SAND && h < 0.78) {
-          setInst(sandIm, ns, x, t.h + 0.05, z, 0.7 + hash01(cx, 12) * 1.8, hash01(cz, 13) * 6, hash01(cx, 31) * 0.5);
+        if (sand && ns < MAX_SAND && h < 0.35) {
+          setInst(sandIm, ns, x, t.h + 0.05, z, 0.7 + hash01(cx, 12) * 1.4, hash01(cz, 13) * 6);
           ns++;
         }
-        if (snow && nw < MAX_SNOW && h < 0.8) {
-          setInst(snowIm, nw, x, t.h + 0.06, z, 0.7 + hash01(cx, 14) * 1.7, hash01(cz, 15) * 6);
+        if (snow && nw < MAX_SNOW && h < 0.3) {
+          setInst(snowIm, nw, x, t.h + 0.06, z, 0.7 + hash01(cx, 14) * 1.3, hash01(cz, 15) * 6);
           nw++;
         }
-        if (!snow && !sand && !rock && nd < MAX_DIRT && h > 0.78) {
-          setInst(dirtIm, nd, x, t.h + 0.04, z, 0.55 + hash01(cx, 16) * 1.2, hash01(cz, 17) * 6);
+        if (!snow && !sand && !rock && nd < MAX_DIRT && h > 0.9) {
+          setInst(dirtIm, nd, x, t.h + 0.04, z, 0.55 + hash01(cx, 16) * 1.0, hash01(cz, 17) * 6);
           nd++;
         }
-        if (nr < MAX_ROCK && (rock || (t.elev > 900 && h > 0.72) || (slope > 0.25 && h > 0.85))) {
-          setInst(
-            rockIm,
-            nr,
-            x,
-            t.h + 0.12,
-            z,
-            0.55 + hash01(cz, 19) * (rock ? 2.2 : 1.3),
-            hash01(cx, 20) * 6,
-            hash01(cz, 33) * 0.8,
-          );
+        if (nr < MAX_ROCK && ((rock && h < 0.45) || (t.elev > 1200 && h > 0.92))) {
+          setInst(rockIm, nr, x, t.h + 0.12, z, 0.55 + hash01(cz, 19) * 1.4, hash01(cx, 20) * 6);
           nr++;
         }
       }
