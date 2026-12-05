@@ -109,3 +109,27 @@ export async function handleSave(req, res) {
 export async function handleHealth(_req, res) {
   res.status(200).json({ ok: true });
 }
+
+export async function handlePeers(req, res) {
+  try {
+    const user = readToken(req);
+    if (!user?.sub) {
+      res.status(401).json({ error: "no token" });
+      return;
+    }
+    const db = await getDb();
+    const docs = await db
+      .collection("users")
+      .find(
+        { username: { $ne: user.sub }, lat: { $ne: null }, lon: { $ne: null } },
+        { projection: { username: 1, lat: 1, lon: 1, _id: 0 } },
+      )
+      .toArray();
+    res.status(200).json({
+      peers: docs.filter((d) => Number.isFinite(d.lat) && Number.isFinite(d.lon)),
+    });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "peers falló" });
+  }
+}

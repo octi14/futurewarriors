@@ -17,6 +17,7 @@ import {
 } from "../sim/world";
 import { rarityGlowStrength } from "./itemMesh";
 import { itemIconDataUrl, itemTooltipHtml } from "./itemIcon";
+import type { PeerPos } from "../shared/api";
 
 export type ProjectFn = (worldX: number, worldZ: number, height: number) => {
   x: number;
@@ -135,6 +136,9 @@ export function bindHud(handlers: {
   const worldMapTiles = document.getElementById("world-map-tiles")!;
   const worldMapYou = document.getElementById("world-map-you")!;
   const worldMapHubs = document.getElementById("world-map-hubs")!;
+  const worldMapPeers = document.getElementById("world-map-peers")!;
+  const geoPeers = document.getElementById("geo-peers")!;
+  let peers: PeerPos[] = [];
   let wmZ = 4;
   let wmLat = 0;
   let wmLon = 0;
@@ -196,6 +200,14 @@ export function bindHud(handlers: {
     const py = mercY(playerLat, z) - y0;
     worldMapYou.style.left = `${px}px`;
     worldMapYou.style.top = `${py}px`;
+    let peerHtml = "";
+    for (const peer of peers) {
+      const hx = mercX(peer.lon, z) - x0;
+      const hy = mercY(peer.lat, z) - y0;
+      if (hx < -20 || hy < -20 || hx > w + 20 || hy > h + 20) continue;
+      peerHtml += `<div class="wm-peer" title="${peer.username}" style="left:${hx}px;top:${hy}px"><span>${peer.username}</span></div>`;
+    }
+    worldMapPeers.innerHTML = peerHtml;
   };
   const zoomWorldMap = (delta: number, cx?: number, cy?: number) => {
     const w = worldMapView.clientWidth || 1;
@@ -283,7 +295,20 @@ export function bindHud(handlers: {
     }
     const fx = tx - ix;
     const fy = ty - iy;
-    geoTiles.style.transform = `translate(${(0.5 - fx) * 33.333}%, ${(0.5 - fy) * 33.333}%)`;
+    const tileShiftX = (0.5 - fx) * 33.333;
+    const tileShiftY = (0.5 - fy) * 33.333;
+    geoTiles.style.transform = `translate(${tileShiftX}%, ${tileShiftY}%)`;
+    let peerHtml = "";
+    for (const peer of peers) {
+      const ptx = lon2tile(peer.lon, GEO_Z);
+      const pty = lat2tile(peer.lat, GEO_Z);
+      const left = ((ptx - (ix - 1)) / 3) * 100 + tileShiftX;
+      const top = ((pty - (iy - 1)) / 3) * 100 + tileShiftY;
+      if (left < -10 || top < -10 || left > 110 || top > 110) continue;
+      peerHtml += `<div class="geo-peer" style="left:${left}%;top:${top}%"><span>${peer.username}</span></div>`;
+    }
+    geoPeers.style.transform = "none";
+    geoPeers.innerHTML = peerHtml;
   };
 
   let lastKey = "";
@@ -686,5 +711,9 @@ export function bindHud(handlers: {
     floatersEl.innerHTML = bits.join("");
   }
 
-  return { update };
+  function setPeers(next: PeerPos[]): void {
+    peers = next;
+  }
+
+  return { update, setPeers };
 }

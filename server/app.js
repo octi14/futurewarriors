@@ -1,6 +1,6 @@
 import express from "express";
 import cors from "cors";
-import { handleHealth, handleLogin, handleMe, handleSave } from "./handlers.js";
+import { handleHealth, handleLogin, handleMe, handlePeers, handleSave } from "./handlers.js";
 
 export function createApp() {
   const app = express();
@@ -11,6 +11,7 @@ export function createApp() {
   app.post("/api/auth/login", (req, res) => void handleLogin(req, res));
   app.get("/api/player/me", (req, res) => void handleMe(req, res));
   app.post("/api/player/save", (req, res) => void handleSave(req, res));
+  app.get("/api/players", (req, res) => void handlePeers(req, res));
 
   return app;
 }

@@ -918,13 +918,13 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   const sandMat = new THREE.MeshStandardMaterial({ color: 0xc2a66a, roughness: 0.88 });
   const snowMat = new THREE.MeshStandardMaterial({ color: 0xe8eef4, roughness: 0.78 });
   const tundraMat = new THREE.MeshStandardMaterial({ color: 0x6e7458, roughness: 0.96, side: THREE.DoubleSide });
-  const MAX_TREE = 36;
-  const MAX_GRASS = 160;
-  const MAX_DIRT = 40;
-  const MAX_SAND = 48;
-  const MAX_SNOW = 48;
-  const MAX_ROCK = 55;
-  const MAX_TUNDRA = 40;
+  const MAX_TREE = 8;
+  const MAX_GRASS = 40;
+  const MAX_DIRT = 12;
+  const MAX_SAND = 14;
+  const MAX_SNOW = 14;
+  const MAX_ROCK = 10;
+  const MAX_TUNDRA = 10;
   const treeTrunk = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.16, 0.28, 3.4, 5), woodMat, MAX_TREE);
   const treeCanopy = new THREE.InstancedMesh(new THREE.SphereGeometry(1.35, 5, 4), canopyMat, MAX_TREE);
   const grassGeo = new THREE.PlaneGeometry(0.22, 0.55);
@@ -976,8 +976,8 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     let nw = 0;
     let nr = 0;
     let ntu = 0;
-    const CELL = 9;
-    const R = 42;
+    const CELL = 14;
+    const R = 36;
     const cx0 = Math.floor((px - R) / CELL);
     const cx1 = Math.floor((px + R) / CELL);
     const cz0 = Math.floor((pz - R) / CELL);
@@ -1001,34 +1001,34 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         const tundra = !snow && !rock && !sand && t.elev > 1400 && t.elev < 2600;
         const green = !snow && !rock && !sand && !tundra && t.elev > 2 && t.elev < 1900 && alat < 66;
         const h = hash01(cx * 1.17, cz * 0.93);
-        if (green && h < 0.12 && nt < MAX_TREE) {
+        if (green && h < 0.04 && nt < MAX_TREE) {
           const s = 0.85 + hash01(cx, 4.4) * 1.2;
           const ry = hash01(cz, 5.2) * 6.3;
           setInst(treeTrunk, nt, x, t.h + 1.7 * s, z, s, ry);
           setInst(treeCanopy, nt, x, t.h + 3.5 * s, z, s, ry);
           nt++;
         }
-        if (green && ng < MAX_GRASS && h < 0.28) {
+        if (green && ng < MAX_GRASS && h < 0.1) {
           setInst(grassIm, ng, x, t.h, z, 0.75 + hash01(cx, 9.2) * 1.1, hash01(cz, 3) * 6.28);
           ng++;
         }
-        if (tundra && ntu < MAX_TUNDRA && h < 0.22) {
+        if (tundra && ntu < MAX_TUNDRA && h < 0.08) {
           setInst(tundraIm, ntu, x, t.h, z, 0.55 + hash01(cx, 21) * 0.8, hash01(cz, 22) * 6.28);
           ntu++;
         }
-        if (sand && ns < MAX_SAND && h < 0.35) {
+        if (sand && ns < MAX_SAND && h < 0.12) {
           setInst(sandIm, ns, x, t.h + 0.05, z, 0.7 + hash01(cx, 12) * 1.4, hash01(cz, 13) * 6);
           ns++;
         }
-        if (snow && nw < MAX_SNOW && h < 0.3) {
+        if (snow && nw < MAX_SNOW && h < 0.1) {
           setInst(snowIm, nw, x, t.h + 0.06, z, 0.7 + hash01(cx, 14) * 1.3, hash01(cz, 15) * 6);
           nw++;
         }
-        if (!snow && !sand && !rock && nd < MAX_DIRT && h > 0.9) {
+        if (!snow && !sand && !rock && nd < MAX_DIRT && h > 0.96) {
           setInst(dirtIm, nd, x, t.h + 0.04, z, 0.55 + hash01(cx, 16) * 1.0, hash01(cz, 17) * 6);
           nd++;
         }
-        if (nr < MAX_ROCK && ((rock && h < 0.45) || (t.elev > 1200 && h > 0.92))) {
+        if (nr < MAX_ROCK && rock && h < 0.12) {
           setInst(rockIm, nr, x, t.h + 0.12, z, 0.55 + hash01(cz, 19) * 1.4, hash01(cx, 20) * 6);
           nr++;
         }

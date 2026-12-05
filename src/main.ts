@@ -29,6 +29,7 @@ import {
 } from "./shared/worldTerrain";
 import { unlockWaterAudio } from "./render/waterAudio";
 import {
+  fetchPeers,
   getToken,
   login,
   savePlayer,
@@ -198,10 +199,14 @@ window.addEventListener("keydown", (e) => {
     toggleWorldMap(world);
     syncLookLock();
   }
-  if (e.code === "Escape" && world.mapOpen) {
-    e.preventDefault();
-    toggleWorldMap(world);
-    syncLookLock();
+  if (e.code === "Escape") {
+    if (world.mapOpen || world.inventoryOpen || world.characterOpen) {
+      e.preventDefault();
+      if (world.mapOpen) toggleWorldMap(world);
+      if (world.inventoryOpen) toggleInventory(world);
+      if (world.characterOpen) toggleCharacter(world);
+      syncLookLock();
+    }
   }
 });
 window.addEventListener("keyup", (e) => keys.delete(e.code));
@@ -308,6 +313,15 @@ window.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("resize", () => render.resize());
 setInterval(persistNow, 20000);
+setInterval(() => {
+  if (!getToken()) return;
+  void fetchPeers()
+    .then((r) => hud.setPeers(r.peers ?? []))
+    .catch(() => {});
+}, 5000);
+void fetchPeers()
+  .then((r) => hud.setPeers(r.peers ?? []))
+  .catch(() => {});
 
 function readInput(): InputState {
   let moveX = 0;
