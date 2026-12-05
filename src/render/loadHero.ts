@@ -140,6 +140,105 @@ export function makeLookalike(): AiBodyHandle {
   };
 }
 
+/** Peer online: héroe clon con grips de equipo. */
+export function makePeerHero(): HeroHandle {
+  if (!styledHuman) throw new Error("makePeerHero antes de createHero");
+  const model = cloneSkinned(styledHuman);
+  const root = new THREE.Group();
+  root.add(model);
+  const bodySkins: THREE.SkinnedMesh[] = [];
+  model.traverse((o) => {
+    if (o instanceof THREE.SkinnedMesh) bodySkins.push(o);
+  });
+  const skinnedLayer = new THREE.Group();
+  skinnedLayer.name = "skinned-gear";
+  model.add(skinnedLayer);
+  model.updateMatrixWorld(true);
+  const palmR =
+    findObj(model, ["MiddleHandR", "PalmR", "FingersR"]) ??
+    findObj(model, ["LowerArmR"]) ??
+    model;
+  const palmL =
+    findObj(model, ["MiddleHandL", "PalmL", "FingersL"]) ??
+    findObj(model, ["LowerArmL"]) ??
+    model;
+  const headBone = findObj(model, ["Head"]) ?? model;
+  const torsoBone = findObj(model, ["Torso"]) ?? findObj(model, ["Abdomen"]) ?? model;
+  const beltBone = findObj(model, ["Abdomen"]) ?? findObj(model, ["Hips"]) ?? model;
+  const footL = findObj(model, ["FootL"]) ?? model;
+  const footR = findObj(model, ["FootR"]) ?? model;
+  const handGrip = new THREE.Group();
+  handGrip.position.set(0, 0.02, 0.02);
+  palmR.add(handGrip);
+  const offhandGrip = new THREE.Group();
+  offhandGrip.position.set(0, 0.02, 0.02);
+  palmL.add(offhandGrip);
+  const headGrip = new THREE.Group();
+  headGrip.position.set(0, 0.22, 0.04);
+  headBone.add(headGrip);
+  const torsoGrip = new THREE.Group();
+  torsoGrip.position.set(0, 0.28, 0.03);
+  torsoBone.add(torsoGrip);
+  const beltGrip = new THREE.Group();
+  beltGrip.position.set(0, 0.08, 0.02);
+  beltBone.add(beltGrip);
+  const bootGripL = new THREE.Group();
+  bootGripL.position.set(0, 0.08, -0.05);
+  bootGripL.rotation.set(Math.PI / 2, Math.PI, 0);
+  bootGripL.scale.setScalar(1.3);
+  footL.add(bootGripL);
+  const bootGripR = new THREE.Group();
+  bootGripR.position.set(0, 0.08, -0.05);
+  bootGripR.rotation.set(Math.PI / 2, Math.PI, 0);
+  bootGripR.scale.setScalar(1.3);
+  footR.add(bootGripR);
+  const gloveGripL = new THREE.Group();
+  const gloveGripR = new THREE.Group();
+  palmL.add(gloveGripL);
+  palmR.add(gloveGripR);
+  const mixer = new THREE.AnimationMixer(model);
+  const clip = (names: string[]) => {
+    const found = humanClips.find((a) => names.includes(a.name)) ?? humanClips[0];
+    return mixer.clipAction(found!);
+  };
+  const idle = clip(["Man_Idle", "Man_Standing"]);
+  const walk = clip(["Man_Walk"]);
+  idle.play();
+  walk.play();
+  idle.weight = 1;
+  walk.weight = 0;
+  const nop = () => {};
+  return {
+    root,
+    mixer,
+    actions: { idle, walk },
+    bodySkins,
+    skinnedLayer,
+    handGrip,
+    offhandGrip,
+    headGrip,
+    torsoGrip,
+    beltGrip,
+    bootGripL,
+    bootGripR,
+    gloveGripL,
+    gloveGripR,
+    setHurt: nop,
+    setFps: nop,
+    getEyeWorld: (out) => out.set(0, 1.6, 0),
+    update(dt, _wp, moving) {
+      walk.weight = THREE.MathUtils.damp(walk.weight, moving ? 1 : 0, 12, dt);
+      idle.weight = THREE.MathUtils.damp(idle.weight, moving ? 0 : 1, 12, dt);
+      mixer.update(dt);
+    },
+    applyCombat: nop,
+    applySlash: nop,
+    setPoseOverlay: nop,
+    tickEditor: nop,
+    sampleClipPose: () => ({}),
+  };
+}
+
 let styledHuman: THREE.Object3D | null = null;
 let humanClips: THREE.AnimationClip[] = [];
 

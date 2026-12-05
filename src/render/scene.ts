@@ -26,7 +26,9 @@ import {
   type EquipMeshes,
 } from "./equipAttach";
 import { buildItemMesh, buildProjectileMesh, disposeObject3D, preloadFixedWeapons, setWeaponJet, tickHangChains } from "./itemMesh";
-import { createHero, makeLookalike } from "./loadHero";
+import { createHero, makeLookalike, makePeerHero, type HeroHandle } from "./loadHero";
+import { emptyEquipment } from "../sim/world";
+import type { Equipment } from "../shared/types";
 
 export type RenderHandles = {
   renderer: THREE.WebGLRenderer;
@@ -1121,9 +1123,14 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   }
 
   let peersList: PeerPos[] = [];
-  const peerMeshes = new Map<string, AiBodyHandle>();
+  type PeerVis = { hero: HeroHandle; meshes: EquipMeshes; equipKey: string; lastX: number; lastZ: number };
+  const peerVis = new Map<string, PeerVis>();
   function setPeers(peers: PeerPos[]): void {
     peersList = peers;
+  }
+  function asEquipment(raw: unknown): Equipment {
+    if (!raw || typeof raw !== "object") return emptyEquipment();
+    return { ...emptyEquipment(), ...(raw as Partial<Equipment>) };
   }
 
   let equipMeshes: EquipMeshes = emptyEquipMeshes();
@@ -1505,23 +1512,40 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       for (const peer of peersList) {
         if (!Number.isFinite(peer.lat) || !Number.isFinite(peer.lon)) continue;
         peerSeen.add(peer.username);
-        let body = peerMeshes.get(peer.username);
-        if (!body) {
-          body = acquireLookalike();
-          peerMeshes.set(peer.username, body);
+        let vis = peerVis.get(peer.username);
+        if (!vis) {
+          const heroP = makePeerHero();
+          heroP.root.rotation.y = Math.PI;
+          const meshes = emptyEquipMeshes();
+          mountEquipMeshes(heroP, meshes);
+          scene.add(heroP.root);
+          vis = { hero: heroP, meshes, equipKey: "", lastX: 0, lastZ: 0 };
+          peerVis.set(peer.username, vis);
         }
         const gp = latLonToGame(peer.lat, peer.lon);
         const gh = sampleTerrain(gp.x, gp.z).h;
-        body.root.visible = true;
-        body.root.position.set(gp.x, gh, gp.z);
-        body.root.rotation.y = Math.PI;
-        body.update(dt, world.time * 2.2, false, 0, false, 0, 1);
+        const moving =
+          Math.hypot(gp.x - vis.lastX, gp.z - vis.lastZ) > 0.08;
+        if (moving) {
+          vis.hero.root.rotation.y = Math.atan2(gp.x - vis.lastX, gp.z - vis.lastZ) + Math.PI;
+        }
+        vis.lastX = gp.x;
+        vis.lastZ = gp.z;
+        vis.hero.root.visible = true;
+        vis.hero.root.position.set(gp.x, gh, gp.z);
+        vis.hero.update(dt, 0, moving, false);
+        const eq = asEquipment(peer.equipment);
+        const key = equipKey(eq);
+        if (key !== vis.equipKey) {
+          vis.equipKey = key;
+          vis.meshes = attachEquippedVisuals(vis.hero, vis.meshes, eq);
+        }
       }
     }
-    for (const [name, body] of peerMeshes) {
+    for (const [name, vis] of peerVis) {
       if (!peerSeen.has(name)) {
-        releaseLookalike(body);
-        peerMeshes.delete(name);
+        scene.remove(vis.hero.root);
+        peerVis.delete(name);
       }
     }
     for (const [id, body] of aiMeshes) {

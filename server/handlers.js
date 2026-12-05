@@ -122,11 +122,18 @@ export async function handlePeers(req, res) {
       .collection("users")
       .find(
         { username: { $ne: user.sub }, lat: { $ne: null }, lon: { $ne: null } },
-        { projection: { username: 1, lat: 1, lon: 1, _id: 0 } },
+        { projection: { username: 1, lat: 1, lon: 1, inventory: 1, _id: 0 } },
       )
       .toArray();
     res.status(200).json({
-      peers: docs.filter((d) => Number.isFinite(d.lat) && Number.isFinite(d.lon)),
+      peers: docs
+        .filter((d) => Number.isFinite(d.lat) && Number.isFinite(d.lon))
+        .map((d) => ({
+          username: d.username,
+          lat: d.lat,
+          lon: d.lon,
+          equipment: d.inventory?.equipment ?? null,
+        })),
     });
   } catch (e) {
     console.error(e);

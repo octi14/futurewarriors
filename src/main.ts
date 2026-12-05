@@ -322,8 +322,8 @@ function syncPeers(): void {
     })
     .catch(() => {});
 }
-setInterval(persistNow, 2500);
-setInterval(syncPeers, 2000);
+setInterval(persistNow, 50);
+setInterval(syncPeers, 50);
 syncPeers();
 
 function readInput(): InputState {

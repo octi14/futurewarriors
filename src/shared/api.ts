@@ -55,7 +55,12 @@ export function savePlayer(payload: {
   return req("/api/player/save", { method: "POST", body: JSON.stringify(payload) });
 }
 
-export type PeerPos = { username: string; lat: number; lon: number };
+export type PeerPos = {
+  username: string;
+  lat: number;
+  lon: number;
+  equipment?: unknown;
+};
 
 export function fetchPeers(): Promise<{ peers: PeerPos[] }> {
   return req("/api/players");
