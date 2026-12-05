@@ -1,5 +1,5 @@
 /** Escala horizontal 1:4 respecto de la Tierra (PLAN) - 1:10 para el terreno real. */
-export const WORLD_SCALE = 1 / 8;
+export const WORLD_SCALE = 1 / 20;
 /** Relieve visual (metros reales → altura de juego). */
 const VERT = WORLD_SCALE * 1;
 const M_PER_DEG = 111_320;
