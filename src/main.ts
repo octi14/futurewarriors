@@ -15,18 +15,22 @@ import {
   toggleWorldMap,
   tryAttack,
   unequipSlot,
-  applyGearToPlayer,
   type InputState,
 } from "./sim/world";
 import { createRenderer } from "./render/scene";
 import { bindHud } from "./render/hud";
-import { pickRandomLandOrigin } from "./shared/worldTerrain";
-import { createClubItem } from "./shared/gear";
-import type { ClubParams } from "./shared/types";
+import { pickFixedOrigin, pickRandomLandOrigin, terrainBusy } from "./shared/worldTerrain";
 import { unlockWaterAudio } from "./render/waterAudio";
 
 const app = document.getElementById("app")!;
-await pickRandomLandOrigin();
+const SPAWN_MODE_KEY = "fw.spawn.mode";
+const spawnMode = localStorage.getItem(SPAWN_MODE_KEY);
+if (spawnMode === "andes-once") {
+  localStorage.removeItem(SPAWN_MODE_KEY);
+  await pickFixedOrigin(-32.95, -70.2);
+} else {
+  await pickRandomLandOrigin();
+}
 const world = createWorld({ mapSize: 80, aiCount: 1, bugCount: 4 });
 const hud = bindHud({
   onEquipBag: (id) => equipFromBag(world, id),
@@ -42,16 +46,9 @@ const hud = bindHud({
 });
 
 const projectScratch = new THREE.Vector3();
-const raycaster = new THREE.Raycaster();
-const pointerNdc = new THREE.Vector2();
-const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
-const aimHit = new THREE.Vector3();
 
 let pointerClientX = window.innerWidth * 0.5;
 let pointerClientY = window.innerHeight * 0.5;
-let hasPointer = false;
-let prevPointerX = pointerClientX;
-let prevPointerY = pointerClientY;
 
 const render = await createRenderer(app, world.config.mapSize);
 
@@ -68,17 +65,6 @@ function projectWorld(worldX: number, worldZ: number, height: number) {
     y: (-projectScratch.y * 0.5 + 0.5) * h,
     visible: Math.abs(projectScratch.x) < 1.15 && Math.abs(projectScratch.y) < 1.15,
   };
-}
-
-function mouseToGround(clientX: number, clientY: number): { x: number; y: number } | null {
-  const rect = render.renderer.domElement.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return null;
-  pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
-  pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
-  raycaster.setFromCamera(pointerNdc, render.camera);
-  const ok = raycaster.ray.intersectPlane(groundPlane, aimHit);
-  if (!ok) return null;
-  return { x: aimHit.x, y: aimHit.z };
 }
 
 const keys = new Set<string>();
@@ -164,6 +150,7 @@ viewBtn.addEventListener("click", (e) => {
   toggleView();
 });
 const torchBtn = document.getElementById("torch-btn")!;
+const andesBtn = document.getElementById("spawn-andes-btn") as HTMLButtonElement | null;
 function setTorchUi(): void {
   torchBtn.setAttribute("aria-pressed", String(world.flashlightOn));
 }
@@ -172,13 +159,18 @@ torchBtn.addEventListener("click", (e) => {
   toggleFlashlight(world);
   setTorchUi();
 });
+andesBtn?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  localStorage.setItem(SPAWN_MODE_KEY, "andes-once");
+  location.reload();
+});
 
 let lookPointer: number | null = null;
 window.addEventListener("pointerdown", (e) => {
   unlockWaterAudio();
   if (uiOpen() || document.pointerLockElement) return;
   const t = e.target as HTMLElement;
-  if (t.closest("#inv, #char, #help, #combat-hud, #view-btn, #torch-btn, #geo-map, #world-map")) return;
+  if (t.closest("#inv, #char, #help, #combat-hud, #view-btn, #torch-btn, #spawn-andes-btn, #geo-map, #world-map")) return;
   lookPointer = e.pointerId;
 });
 window.addEventListener("pointermove", (e) => {
@@ -196,7 +188,6 @@ window.addEventListener("pointercancel", (e) => {
 window.addEventListener("mousemove", (e) => {
   pointerClientX = e.clientX;
   pointerClientY = e.clientY;
-  hasPointer = true;
   if (!uiOpen() && document.pointerLockElement) {
     lookYaw -= e.movementX * 0.0022;
     render.addPitch(-e.movementY * 0.0018);
@@ -204,7 +195,7 @@ window.addEventListener("mousemove", (e) => {
 });
 window.addEventListener("mousedown", (e) => {
   const t = e.target as HTMLElement;
-  if (t.closest("#inv, #char, #help, #combat-hud, #view-btn, #torch-btn, #geo-map, #world-map")) return;
+  if (t.closest("#inv, #char, #help, #combat-hud, #view-btn, #torch-btn, #spawn-andes-btn, #geo-map, #world-map")) return;
   if (
     !uiOpen() &&
     !document.pointerLockElement &&
@@ -248,9 +239,6 @@ function readInput(): InputState {
     moveY = fz * f + fx * s;
   }
 
-  prevPointerX = pointerClientX;
-  prevPointerY = pointerClientY;
-
   const pitch = render.pitch();
   const fx = -Math.sin(lookYaw);
   const fz = -Math.cos(lookYaw);
@@ -278,9 +266,27 @@ function readInput(): InputState {
 }
 
 let last = performance.now();
+let bootFrames = 0;
+let bootGood = 0;
+const bootT0 = performance.now();
+function spawnPlayer(): void {
+  world.spawned = true;
+  document.body.classList.remove("boot");
+}
 function frame(now: number): void {
-  const dt = Math.min(0.05, (now - last) / 1000);
+  const rawDt = (now - last) / 1000;
+  const dt = Math.min(0.05, rawDt);
   last = now;
+  if (!world.spawned) {
+    world.time += dt;
+    render.sync(world);
+    bootFrames++;
+    const fluid = bootFrames > 10 && rawDt > 0 && rawDt < 1 / 40;
+    bootGood = fluid ? bootGood + 1 : 0;
+    if ((bootGood >= 24 && !terrainBusy() && now - bootT0 > 900) || now - bootT0 > 14000) spawnPlayer();
+    requestAnimationFrame(frame);
+    return;
+  }
   if (lmbHeld) doAttack();
   stepWorld(world, dt, readInput());
   render.sync(world);

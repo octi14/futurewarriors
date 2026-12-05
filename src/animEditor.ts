@@ -113,10 +113,10 @@ function mergeSaved(base: Record<string, AnimClip>, saved: Record<string, AnimCl
 
 function loadAll(): Record<string, AnimClip> {
   const base = defaultClips();
-  mergeSaved(base, bakedAnims as Record<string, AnimClip>);
+  mergeSaved(base, bakedAnims as unknown as Record<string, AnimClip>);
   try {
     const raw = localStorage.getItem(STORE);
-    if (raw) mergeSaved(base, JSON.parse(raw) as Record<string, AnimClip>);
+    if (raw) mergeSaved(base, JSON.parse(raw) as unknown as Record<string, AnimClip>);
   } catch {
     /* ignore */
   }
@@ -453,7 +453,7 @@ export function mountAnimEditor(opts?: {
   }
   root.querySelector("#ae-tl")!.addEventListener("click", (e) => {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    const u = Math.min(0.99, Math.max(0, (e.clientX - r.left) / r.width));
+    const u = Math.min(0.99, Math.max(0, ((e as MouseEvent).clientX - r.left) / r.width));
     playing = false;
     const c = cur();
     let best = 0;

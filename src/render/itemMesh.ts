@@ -2633,7 +2633,7 @@ export function buildProjectileMesh(p: Projectile): THREE.Group {
 }
 
 /** Versión compacta para loot / icono 3D (mismas tipologías). */
-function buildArmorMesh(paramsIn: ArmorParams): THREE.Group {
+function _buildArmorMesh(paramsIn: ArmorParams): THREE.Group {
   const params = { ...paramsIn, style: armorVisual(paramsIn.style) };
   const g = new THREE.Group();
   const mat = makeArmorSurfaceMat(params);
@@ -2724,7 +2724,7 @@ function gloveMat(params: GlovesParams): THREE.Material {
       });
 }
 
-function buildGlovesMesh(paramsIn: GlovesParams): THREE.Group {
+function _buildGlovesMesh(paramsIn: GlovesParams): THREE.Group {
   const params = { ...paramsIn, style: gloveVisual(paramsIn.style) };
   const g = new THREE.Group();
   const mat = gloveMat(params);
@@ -2763,7 +2763,7 @@ export function buildWornGloveMesh(params: GlovesParams): THREE.Group {
   return g;
 }
 
-function buildBeltMesh(paramsIn: BeltParams): THREE.Group {
+function _buildBeltMesh(paramsIn: BeltParams): THREE.Group {
   const params = { ...paramsIn, style: beltVisual(paramsIn.style) };
   const g = new THREE.Group();
   const mat =

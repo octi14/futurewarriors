@@ -6,7 +6,7 @@ Fuente: plan Cursor `mmo_planeta_fases`. Documento maestro de arquitectura y fas
 
 Este documento es la **fuente de verdad** del proyecto.
 
-**Estado (2026-11-30):** Fase 0 **hecha**. Fase **1a** (offline, sin red) **en curso**. **1b** y fases 2+ siguen bloqueadas: no hay host de juego. Mongo Atlas sigue opcional.
+**Estado (2026-12-04):** Fase 0 **hecha**. Fase **1a** (offline, sin red) **avanzada**: geo real (DEM + satélite + OSM), TPS/FPS, personaje Quaternius, editor de animaciones, hubs de transporte como puntos. **1b** y fases 2+ bloqueadas: no hay host de juego. Mongo Atlas opcional.
 
 ---
 
@@ -31,7 +31,7 @@ El proyecto es ambicioso y de desarrollo prolongado. La arquitectura debe permit
 - **Sistema bancario**: deseado, diseño aún no cerrado.
 - Transporte mínimo: **avión y barco**.
 - Foco social a largo plazo: **fomentar PvP** más que PvE; la IA existe como filler de contenido/loot, no como eje principal del juego final.
-- Escala: candidata inicial **1:4** respecto de dimensiones terrestres (tunable). 1:1 puede ser demasiado vacío/lento; 1:2–1:3 también son opciones tras playtest de densidad.
+- Escala: **`WORLD_SCALE` actual = 1/30** (tunable en `src/shared/worldTerrain.ts`). 1:1 vacío/lento; 1:4 era la candidata de diseño; se comprimió para playtest. Ajustar tras densidad PvP.
 
 ---
 
@@ -62,7 +62,7 @@ Una costa puede verse “realista”, medir X metros de juego a escala 1:4, y un
 
 ### 2.3 Criterio de escala 1:4
 
-- Constante de diseño: `WORLD_SCALE` (inicial `1/4`), cambiable sin rehacer el sistema de coordenadas.
+- Constante de diseño: `WORLD_SCALE` (hoy `1/30`; antes 1/4 y 1/10), cambiable sin rehacer el sistema de coordenadas.
 - 1:1 suele producir mapas vacíos y walk-times muertos para un MMO.
 - 1:4 mantiene siluetas reconocibles y densifica encuentros.
 - Tras playtests de densidad PvP: si sobra vacío → comprimir más (1:6/1:8); si se siente chico → acercar a 1:2.
@@ -72,11 +72,11 @@ Una costa puede verse “realista”, medir X metros de juego a escala 1:4, y un
 
 ## 3. Cámara y representación visual
 
-- Preferencia fuerte: **cámara 3D isométrica** (ángulo fijo o casi fijo, perspectiva suave u ortográfica).
-- Alternativa a evaluar más tarde: tercera persona / 3D tradicional.
-- Criterios de evaluación: rendimiento, inmersión, exploración, combate, visibilidad, complejidad de desarrollo, representación de mundo gigantesco.
+- **Hecho:** tercera persona **detrás del personaje** (no isométrica) + primera persona (toggle V). Pointer-lock, WASD relativo a la mirada. Brújula N = −Z.
 - Estética atractiva **sin** hiperrealismo. Prioridad: coherencia visual, reconocimiento geográfico, eficiencia.
-- **Hecho:** cámara isométrica 3D + primera persona (toggle V / botón), brújula N = −Z.
+- Terreno: teselas **satélite** (Esri World Imagery) con **filtro a bioma** (pasto/arena/nieve/tundra/roca/tierra). Agua = malla+shader que **llena** ríos/océanos (lecho excavado, no solo textura). DEM Terrarium + OSM Overpass + máscara sat vs topo.
+- Scatter 3D de árboles/rocas/pasto: **apagado** por ahora (se reactivará cuando el suelo se vea bien).
+- Personaje: HumanMale Quaternius skinned + equipo skinned; clips GLB idle/walk/run/jump/punch/slash. Editor de animaciones en `/preview.html` (F3); persistencia `src/data/fw-anims.json` + localStorage.
 
 ---
 
@@ -139,7 +139,7 @@ Las distancias planetarias exigen medios de transporte. Mínimo confirmado: **av
 - Un viaje es **entidad persistente de servidor**, no animación atada al cliente abierto.
 - No hace falta simular física completa del vehículo durante el traslado.
 
-**No implementar en Fase 0.** Dejar tipos/interfaces en `shared/` solo si no ensucia; si no, documentar aquí y crear en Fase 2.
+**Hecho (puntos, no viajes):** `public/data/transportHubs.json` (aeropuertos por capital/ciudades >500k, puertos en costas de capitales) + markers 3D y dots en mapa mundial. **No hay** `Trip` persistente ni perder control del personaje.
 
 ---
 
@@ -235,11 +235,11 @@ Requisito confirmado a medio plazo: chat de voz espacial/por radio de proximidad
 | Capa | Fase 0 (ahora) | Proyección post-gate |
 |---|---|---|
 | Cliente 3D | Vite + Three.js + TypeScript | Mismo, salvo review que diga lo contrario |
-| Cámara | Isométrica 3D + 1ª persona | Mantener ambas |
+| Cámara | TPS detrás + 1ª persona | Mantener ambas |
 | Simulación | Módulo `sim/` **en el mismo proceso del cliente** | Extraer a Node autoritativo + WebSocket |
 | Persistencia | Memoria + opcional Mongo Atlas | Mongo (o reevaluar) para cuentas/inventarios/viajes |
 | Networking | Ninguno | WS autoritativo; regiones; shards cuando haya carga |
-| Mundo | Terreno local infinito (tile que sigue al jugador, `WORLD_SCALE`, agua/pasto, altura) | Geo real (costas/DEM) + chunks más finos |
+| Mundo | Tile que sigue al jugador; DEM + satélite progresivo (z2→z12, 1 tile a la vez, prioridad jugador); OSM agua; `WORLD_SCALE` 1/30 | Chunks más finos / HLOD |
 
 Principios permanentes:
 
@@ -313,7 +313,7 @@ Instrucciones operativas para el agente al codear:
 Un jugador, sin red. Cubierto:
 
 - Combate melee/ranged, IA, loot procedural, inventario/equipo, HUD (HP, energía, tooltips, brújula).
-- Cámaras iso + 1ª persona; `sim/` vs `render/` + `shared/`.
+- Cámaras TPS + 1ª persona; `sim/` vs `render/` + `shared/`.
 - Ítems: espadas (ítem = hoja), hachas, arcos, ballestas, escudos, armaduras, cascos, botas, pantalones, guantes, cintos, clubs/impro, arrojadizas; rareza por ítem (`rarityGates`).
 - Sin anillos ni amuletos.
 
@@ -325,15 +325,20 @@ Un jugador, sin red. Cubierto:
 
 Sin hostear. Ya está:
 
-- Streaming de terreno que sigue al jugador (sin borde de mapa), agua/pasto, altura pisable, `WORLD_SCALE`.
-- Familias de ítems de gameplay (más que el prototipo de espadas).
-- Brújula.
+- Streaming de terreno que sigue al jugador; altura DEM (Terrarium); satélite Esri con upgrade de zoom ordenado y filtro a materiales de suelo.
+- Agua OSM + sat vs topo: océano/ríos con **profundidad de lecho** y superficie shader.
+- Nombre de lugar (ciudad/país, Nominatim EN) sobre el minimapa.
+- Hubs transporte como puntos (no viajes).
+- Héroe skinned, equipo, preview `/preview.html`, editor de animaciones, clips baked en `src/data/fw-anims.json`.
+- Velocidad: `MOVE_SPEED_PER_STAT` 0.3 → walk **3 m/s**, sprint **×1.5 = 4.5 m/s** (`src/sim/world.ts`).
+- Brújula, inventario, combate.
 
 Pendiente 1a:
 
-- Geo real (costas/DEM), no solo ruido a lon/lat.
+- Pulir biomas en suelo (el filtro sat es el foco actual; vegetación 3D después).
 - Chunks más explícitos / más distancia.
 - Reglas de corpse/loot orientadas a PvP (aunque el PvP online llegue después).
+- Viajes avión/barco (hoy solo markers).
 
 ### Fase 1b — Online local — **BLOQUEADA** (no hay host)
 
@@ -368,7 +373,7 @@ No física completa del vehículo en tránsito.
 
 ### Fase 4 — Planeta, densidad, economía extendida (PROVISIONAL)
 
-- Ingesta de datos geo **reales** (costas, elevación) proyectados con `WORLD_SCALE` (hoy hay placeholder procedural).
+- Refinar geo real ya ingestado (DEM/sat/OSM) y densidad de hotspots; `WORLD_SCALE` tunable.
 - Más regiones; hotspots de encuentro; tuning de escala.
 - Procedural de vegetación/estructuras secundarias.
 - NPC vendors solo si P2P no liquida el mercado.
@@ -390,9 +395,12 @@ No física completa del vehículo en tránsito.
 ## 12. Qué ya está en el repo
 
 1. Este `docs/PLAN.md` (fuente de verdad).
-2. App Vite+TS: `src/sim`, `src/render`, `src/shared`; `npm run dev`.
-3. Fase 0 + avance 1a (terreno local, ítems, HUD). No hay servidor de juego.
+2. App Vite+TS: `src/sim`, `src/render`, `src/shared`; `npm run dev`. Preview de personaje: `/preview.html`.
+3. Geo: `worldTerrain.ts` (DEM, OSM, sat water), `scene.ts` (suelo sat + agua + scatter apagado).
+4. Transporte: `public/data/transportHubs.json` + `tools/gen_transport_hubs.mjs`.
+5. Anims: `src/animEditor.ts`, `src/data/fw-anims.json`, skill `.cursor/skills/hero-anims`.
+6. Fase 0 + 1a avanzada. **No hay servidor de juego.**
 
 ## 13. Fuera de alcance hasta pedido explícito post-gate
 
-Banca detallada, Steam, microservicios, editor visual de armas, crafting completo, modelado manual masivo del planeta, Meshy/Blender como pipeline principal, voz, PvP online.
+Banca detallada, Steam, microservicios, crafting completo, modelado manual masivo del planeta, Meshy como pipeline principal, voz, PvP online. (Hay editor de **animaciones** en preview; no editor visual de armas.)

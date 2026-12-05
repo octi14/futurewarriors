@@ -98,7 +98,7 @@ export type WeaponGripTune = {
 const gripSword: WeaponGripTune = { x: -0.4, y: 0.4, z: -0.115, rx: 0, ry: -Math.PI / 2, rz: 0, s: 1.15 };
 const gripAxe: WeaponGripTune = { x: 0.16, y: 0.36, z: -0.1, rx: 3.1384, ry: -3.1216, rz: -1.4716, s: 1.15 };
 /** Lata vertical, tobera al frente. */
-const gripSpray: WeaponGripTune = {
+const _gripSpray: WeaponGripTune = {
   x: 0.1,
   y: 0.28,
   z: -0.08,

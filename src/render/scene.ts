@@ -89,7 +89,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     fpPitch = on ? -0.28 : -0.12;
     camera.fov = on ? 72 : 58;
     camera.near = on ? 0.045 : 0.18;
-    camera.far = 9000;
+    camera.far = 90000;
     camera.updateProjectionMatrix();
     hero.setFps(on);
   }
@@ -100,7 +100,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   camera.lookAt(0, 0, 0);
 
   const renderer = new THREE.WebGLRenderer({ antialias: true });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
   renderer.shadowMap.enabled = true;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 0.96;
@@ -329,11 +329,13 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   };
 
   const TILE = 6200;
-  const groundGeo = new THREE.PlaneGeometry(TILE, TILE, 320, 320);
+  const GROUND_SEGS = 512;
+  const groundGeo = new THREE.PlaneGeometry(TILE, TILE, GROUND_SEGS, GROUND_SEGS);
   groundGeo.rotateX(-Math.PI / 2);
   const gPos = groundGeo.attributes.position;
   const gUv = groundGeo.attributes.uv;
   const gCol = new Float32Array(gPos.count * 3);
+  const gElev = new Float32Array(gPos.count);
   const waterGeo = groundGeo.clone();
   const wPos = waterGeo.attributes.position;
   const wFlow = new Float32Array(gPos.count * 2);
@@ -342,11 +344,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   waterGeo.setAttribute("flow", new THREE.BufferAttribute(wFlow, 2));
   waterGeo.setAttribute("wet", new THREE.BufferAttribute(wWet, 1));
   waterGeo.setAttribute("depth", new THREE.BufferAttribute(wDepth, 1));
-  const dirt = new THREE.Color(0x5a4a32);
-  const grassC = new THREE.Color(0x3f6a28);
   const sandC = new THREE.Color(0xc2a56b);
-  const rockC = new THREE.Color(0x6a655c);
-  const snowC = new THREE.Color(0xe8eef4);
   const tint = new THREE.Color();
   const satCnv = document.createElement("canvas");
   satCnv.width = satCnv.height = 1;
@@ -355,27 +353,161 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   satTex.anisotropy = Math.min(16, renderer.capabilities.getMaxAnisotropy());
   let satKey = "";
   let satBox = { tx0: 0, ty0: 0, tw: 1, th: 1, z: 12 };
-  const loadSat = (ox: number, oz: number) => {
-    const z = 12;
+  const SAT_Z_MIN = 2;
+  const SAT_Z_MAX = 12;
+  const SAT_INFLIGHT = 1;
+  let satEpoch = 0;
+  let satInflight = 0;
+  let satTexDirty = false;
+  const satDone = new Set<string>();
+  const satLoading = new Set<string>();
+  let satQueue: { z: number; tx: number; ty: number; pri: number }[] = [];
+  const mercAt = (lat: number, lon: number, z: number) => {
     const n = 2 ** z;
+    const xf = ((lon + 180) / 360) * n;
+    const r = (lat * Math.PI) / 180;
+    const yf = ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n;
+    return { xf, yf, tx: Math.floor(xf), ty: Math.floor(yf) };
+  };
+  const satJobKey = (z: number, tx: number, ty: number) => `${z}/${tx}/${ty}`;
+  const enqueueSat = (z: number, tx: number, ty: number, pri: number) => {
+    const k = satJobKey(z, tx, ty);
+    if (satDone.has(k) || satLoading.has(k) || satQueue.some((j) => j.z === z && j.tx === tx && j.ty === ty)) return;
+    satQueue.push({ z, tx, ty, pri });
+  };
+  const drawSatTile = (img: HTMLImageElement, z: number, tx: number, ty: number) => {
+    const ctx = satCnv.getContext("2d");
+    if (!ctx) return;
+    const s = 2 ** (satBox.z - z);
+    const x = ((tx * s - satBox.tx0) / satBox.tw) * satCnv.width;
+    const y = ((ty * s - satBox.ty0) / satBox.th) * satCnv.height;
+    const w = (s / satBox.tw) * satCnv.width;
+    const h = (s / satBox.th) * satCnv.height;
+    ctx.drawImage(img, x, y, w, h);
+    stylizeSatRect(ctx, x, y, w, h);
+    satTexDirty = true;
+  };
+  const stylizeSatRect = (ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number) => {
+    const x0 = Math.max(0, Math.floor(x));
+    const y0 = Math.max(0, Math.floor(y));
+    const ww = Math.max(1, Math.min(satCnv.width - x0, Math.ceil(w + 1)));
+    const hh = Math.max(1, Math.min(satCnv.height - y0, Math.ceil(h + 1)));
+    const im = ctx.getImageData(x0, y0, ww, hh);
+    const d = im.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const r = d[i]!;
+      const g = d[i + 1]!;
+      const b = d[i + 2]!;
+      const lum = 0.3 * r + 0.59 * g + 0.11 * b;
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
+      let tr: number;
+      let tg: number;
+      let tb: number;
+      // Nieve solo si es muy brillante y casi gris (evita techos/nubes/roca clara).
+      if (lum > 220 && sat < 28) {
+        tr = 232;
+        tg = 238;
+        tb = 244;
+      } else if (b > g + 10 && b > r + 16 && lum < 145) {
+        continue;
+      } else if (g > r + 7 && g > 52) {
+        const k = lum / 255;
+        tr = 48 + k * 52;
+        tg = 88 + k * 48;
+        tb = 36 + k * 28;
+      } else if (r > 125 && g > 90 && b < r * 0.88 && lum > 80) {
+        tr = 196;
+        tg = 166;
+        tb = 108;
+      } else if (sat < 30 && lum > 72 && lum < 165) {
+        tr = 118;
+        tg = 126;
+        tb = 108;
+      } else if (lum < 58) {
+        tr = 92;
+        tg = 88;
+        tb = 80;
+      } else {
+        tr = 96;
+        tg = 76;
+        tb = 52;
+      }
+      d[i] = tr * 0.82 + r * 0.18;
+      d[i + 1] = tg * 0.82 + g * 0.18;
+      d[i + 2] = tb * 0.82 + b * 0.18;
+    }
+    ctx.putImageData(im, x0, y0);
+  };
+  const startSatJob = (job: { z: number; tx: number; ty: number }, epoch: number) => {
+    const k = satJobKey(job.z, job.tx, job.ty);
+    satInflight++;
+    satLoading.add(k);
+    const n = 2 ** job.z;
+    const wx = ((job.tx % n) + n) % n;
+    if (job.ty < 0 || job.ty >= n) {
+      satDone.add(k);
+      satLoading.delete(k);
+      satInflight--;
+      return;
+    }
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      satLoading.delete(k);
+      satInflight--;
+      if (epoch !== satEpoch) return;
+      satDone.add(k);
+      drawSatTile(img, job.z, job.tx, job.ty);
+    };
+    img.onerror = () => {
+      satLoading.delete(k);
+      satInflight--;
+      if (epoch === satEpoch) satDone.add(k);
+    };
+    img.src = `https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${job.z}/${job.ty}/${wx}`;
+  };
+  const fillSatQueue = (px: number, pz: number) => {
+    const { lat, lon } = gameToLatLon(px, pz);
+    const scale = (z: number) => 2 ** (satBox.z - z);
+    const range = (z: number) => {
+      const s = scale(z);
+      return {
+        tx0: Math.floor(satBox.tx0 / s),
+        ty0: Math.floor(satBox.ty0 / s),
+        tx1: Math.floor((satBox.tx0 + satBox.tw - 1e-6) / s),
+        ty1: Math.floor((satBox.ty0 + satBox.th - 1e-6) / s),
+      };
+    };
+    const r0 = range(SAT_Z_MIN);
+    for (let ty = r0.ty0; ty <= r0.ty1; ty++) {
+      for (let tx = r0.tx0; tx <= r0.tx1; tx++) enqueueSat(SAT_Z_MIN, tx, ty, SAT_Z_MIN * 1000);
+    }
+    for (let z = SAT_Z_MIN + 2; z <= SAT_Z_MAX; z += 2) {
+      const t = mercAt(lat, lon, z);
+      enqueueSat(z, t.tx, t.ty, z * 1000);
+      if (z < 8) continue;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (!dx && !dy) continue;
+          enqueueSat(z, t.tx + dx, t.ty + dy, z * 1000 + Math.abs(dx) + Math.abs(dy));
+        }
+      }
+    }
+  };
+  const ensureSat = (ox: number, oz: number) => {
+    const z = SAT_Z_MAX;
     const corners = [
       gameToLatLon(ox - TILE / 2, oz - TILE / 2),
       gameToLatLon(ox + TILE / 2, oz - TILE / 2),
       gameToLatLon(ox - TILE / 2, oz + TILE / 2),
       gameToLatLon(ox + TILE / 2, oz + TILE / 2),
     ];
-    const toT = (lat: number, lon: number) => {
-      const xf = ((lon + 180) / 360) * n;
-      const r = (lat * Math.PI) / 180;
-      const yf = ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n;
-      return { xf, yf };
-    };
     let x0 = Infinity;
     let y0 = Infinity;
     let x1 = -Infinity;
     let y1 = -Infinity;
     for (const c of corners) {
-      const t = toT(c.lat, c.lon);
+      const t = mercAt(c.lat, c.lon, z);
       x0 = Math.min(x0, t.xf);
       y0 = Math.min(y0, t.yf);
       x1 = Math.max(x1, t.xf);
@@ -383,46 +515,41 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     }
     const tx0 = Math.floor(x0);
     const ty0 = Math.floor(y0);
-        const tx1 = Math.min(tx0 + 8, Math.floor(x1));
+    const tx1 = Math.min(tx0 + 8, Math.floor(x1));
     const ty1 = Math.min(ty0 + 8, Math.floor(y1));
     const key = `${ox}:${oz}:${tx0}:${ty0}:${tx1}:${ty1}`;
     if (key === satKey) return;
     satKey = key;
-    const tw = tx1 - tx0 + 1;
-    const th = ty1 - ty0 + 1;
-    satBox = { tx0, ty0, tw, th, z };
-    const jobs: Promise<void>[] = [];
-    const ctxHold = { c: null as CanvasRenderingContext2D | null };
-    satCnv.width = tw * 256;
-    satCnv.height = th * 256;
-    ctxHold.c = satCnv.getContext("2d");
-    ctxHold.c!.fillStyle = "#3a4a28";
-    ctxHold.c!.fillRect(0, 0, satCnv.width, satCnv.height);
-    for (let ty = ty0; ty <= ty1; ty++) {
-      for (let tx = tx0; tx <= tx1; tx++) {
-        const wx = ((tx % n) + n) % n;
-        if (ty < 0 || ty >= n) continue;
-        jobs.push(
-          new Promise((resolve) => {
-            const img = new Image();
-            img.crossOrigin = "anonymous";
-            img.onload = () => {
-              ctxHold.c?.drawImage(img, (tx - tx0) * 256, (ty - ty0) * 256);
-              resolve();
-            };
-            img.onerror = () => resolve();
-            img.src = `https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${ty}/${wx}`;
-          }),
-        );
-      }
+    satEpoch++;
+    satInflight = 0;
+    satLoading.clear();
+    satDone.clear();
+    satQueue = [];
+    satBox = { tx0, ty0, tw: tx1 - tx0 + 1, th: ty1 - ty0 + 1, z };
+    satCnv.width = satCnv.height = 4096;
+    const ctx = satCnv.getContext("2d");
+    if (ctx) {
+      ctx.fillStyle = "#3a4a28";
+      ctx.fillRect(0, 0, satCnv.width, satCnv.height);
     }
-    void Promise.all(jobs).then(() => {
+    satTex.needsUpdate = true;
+  };
+  const tickSat = (px: number, pz: number) => {
+    fillSatQueue(px, pz);
+    satQueue.sort((a, b) => a.pri - b.pri);
+    while (satInflight < SAT_INFLIGHT && satQueue.length) {
+      const job = satQueue.shift()!;
+      if (satDone.has(satJobKey(job.z, job.tx, job.ty)) || satLoading.has(satJobKey(job.z, job.tx, job.ty))) continue;
+      startSatJob(job, satEpoch);
+    }
+    if (satTexDirty) {
       satTex.needsUpdate = true;
-    });
+      satTexDirty = false;
+    }
   };
   const paintGround = (ox: number, oz: number) => {
     ensureOsmWater(ox, oz, TILE);
-    loadSat(ox, oz);
+    ensureSat(ox, oz);
     const n = 2 ** satBox.z;
     const toT = (lat: number, lon: number) => {
       const xf = ((lon + 180) / 360) * n;
@@ -435,11 +562,11 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       const wz = oz + gPos.getZ(i);
       const t = sampleTerrain(wx, wz);
       gPos.setY(i, t.h);
-      wPos.setY(i, t.water ? t.surface : t.h - 6);
+      wPos.setY(i, t.water ? t.surface : t.h - 8);
       wFlow[i * 2] = t.flowX;
       wFlow[i * 2 + 1] = t.flowZ;
       wWet[i] = t.water ? 1 : 0;
-      wDepth[i] = t.depth;
+      wDepth[i] = t.water ? Math.max(0.4, t.surface - t.h) : 0;
       const { lat, lon } = gameToLatLon(wx, wz);
       const tt = toT(lat, lon);
       gUv.setXY(
@@ -447,15 +574,12 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         (tt.xf - satBox.tx0) / satBox.tw,
         1 - (tt.yf - satBox.ty0) / satBox.th,
       );
-      const alat = Math.abs(lat);
-      if (t.water) tint.copy(dirt).lerp(new THREE.Color(0x1a1812), 0.55);
-      else if (t.elev > 2200 || (t.elev > 1400 && alat > 42)) tint.copy(snowC);
-      else if (t.elev > 900) tint.copy(rockC);
-      else if (alat < 32 && t.elev < 900 && t.elev > 40) tint.copy(sandC);
-      else tint.copy(dirt).lerp(grassC, 0.55 + Math.min(0.4, t.elev / 800));
+      if (t.water) tint.copy(sandC).lerp(new THREE.Color(0x1a1610), Math.min(0.92, 0.35 + t.depth * 0.04));
+      else tint.setRGB(0.92, 0.92, 0.9);
       gCol[i * 3] = tint.r;
       gCol[i * 3 + 1] = tint.g;
       gCol[i * 3 + 2] = tint.b;
+      gElev[i] = t.elev;
     }
     gPos.needsUpdate = true;
     wPos.needsUpdate = true;
@@ -464,26 +588,120 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     (waterGeo.attributes.depth as THREE.BufferAttribute).needsUpdate = true;
     gUv.needsUpdate = true;
     (groundGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
+    (groundGeo.attributes.elev as THREE.BufferAttribute).needsUpdate = true;
     groundGeo.computeVertexNormals();
     waterGeo.computeVertexNormals();
   };
   groundGeo.setAttribute("color", new THREE.BufferAttribute(gCol, 3));
+  groundGeo.setAttribute("elev", new THREE.BufferAttribute(gElev, 1));
   paintGround(0, 0);
+  const groundMat = new THREE.MeshStandardMaterial({
+    map: satTex,
+    vertexColors: true,
+    roughness: 0.9,
+    metalness: 0.03,
+    envMapIntensity: 0.28,
+  });
+  groundMat.onBeforeCompile = (sh) => {
+    sh.vertexShader = sh.vertexShader
+      .replace(
+        "#include <common>",
+        `#include <common>
+        attribute float elev;
+        varying vec3 vWorldPosFW;
+        varying vec3 vWorldNFW;
+        varying float vElevFW;`,
+      )
+      .replace(
+        "#include <worldpos_vertex>",
+        `#include <worldpos_vertex>
+        vWorldPosFW = worldPosition.xyz;
+        vWorldNFW = normalize(mat3(modelMatrix) * normal);
+        vElevFW = elev;`,
+      );
+    sh.fragmentShader = sh.fragmentShader
+      .replace(
+        "#include <common>",
+        `#include <common>
+        varying vec3 vWorldPosFW;
+        varying vec3 vWorldNFW;
+        varying float vElevFW;
+        float fwHash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453123); }
+        float fwNoise(vec2 p){
+          vec2 i = floor(p), f = fract(p);
+          float a = fwHash(i), b = fwHash(i + vec2(1.0, 0.0));
+          float c = fwHash(i + vec2(0.0, 1.0)), d = fwHash(i + vec2(1.0, 1.0));
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+        }`,
+      )
+      .replace(
+        "#include <map_fragment>",
+        `#include <map_fragment>
+        vec3 sat = diffuseColor.rgb;
+        float lum = dot(sat, vec3(0.299, 0.587, 0.114));
+        float satAmt = max(max(sat.r, sat.g), sat.b) - min(min(sat.r, sat.g), sat.b);
+        float slope = 1.0 - clamp(dot(normalize(vWorldNFW), vec3(0.0, 1.0, 0.0)), 0.0, 1.0);
+        float elevM = vElevFW;
+        // Nieve solo alta + satélite brillante/gris (no por altura de juego).
+        float snowLook = smoothstep(0.72, 0.9, lum) * (1.0 - smoothstep(0.05, 0.22, satAmt));
+        float snowHi = smoothstep(2800.0, 4200.0, elevM);
+        float snow = clamp(snowHi * (0.35 + 0.65 * snowLook) + snowLook * smoothstep(2200.0, 3200.0, elevM) * 0.45, 0.0, 1.0);
+        float rock = smoothstep(0.28, 0.7, slope) * (1.0 - snow);
+        float sand = smoothstep(0.0, 250.0, elevM) * (1.0 - smoothstep(700.0, 1400.0, elevM)) * (1.0 - rock) * (1.0 - snow);
+        sand *= smoothstep(0.02, 0.24, sat.r - sat.b + sat.g * 0.2);
+        float grass = smoothstep(0.2, 0.68, sat.g) * smoothstep(0.03, 0.25, sat.g - sat.r) * (1.0 - rock) * (1.0 - snow);
+        float dirt = max(0.0, 1.0 - max(max(snow, rock), max(sand, grass)));
+        float sumW = snow + rock + sand + grass + dirt + 1e-5;
+        snow /= sumW; rock /= sumW; sand /= sumW; grass /= sumW; dirt /= sumW;
+        vec3 cSnow = vec3(0.84, 0.88, 0.9);
+        vec3 cRock = vec3(0.42, 0.4, 0.37);
+        vec3 cSand = vec3(0.73, 0.62, 0.44);
+        vec3 cGrass = vec3(0.24, 0.38, 0.17);
+        vec3 cDirt = vec3(0.36, 0.29, 0.2);
+        vec2 uvA = vWorldPosFW.xz * 0.09;
+        float n1 = fwNoise(uvA);
+        float n2 = fwNoise(vWorldPosFW.xz * 0.32);
+        float grassFiber = smoothstep(0.45, 0.68, fwNoise(vWorldPosFW.xz * vec2(0.8, 1.9)));
+        float sandRipples = 0.5 + 0.5 * sin(vWorldPosFW.x * 0.22 + fwNoise(vWorldPosFW.xz * 0.2) * 3.14);
+        float rockChips = smoothstep(0.58, 0.92, n2);
+        float snowGrain = fwNoise(vWorldPosFW.xz * 0.7);
+        vec3 texMod =
+          cSnow * (0.92 + snowGrain * 0.12) * snow +
+          cRock * (0.78 + rockChips * 0.28) * rock +
+          cSand * (0.86 + sandRipples * 0.2) * sand +
+          cGrass * (0.82 + grassFiber * 0.24) * grass +
+          cDirt * (0.8 + n1 * 0.2) * dirt;
+        float micro = 0.9 + (n1 - 0.5) * 0.18 + (satAmt - 0.08) * 0.2;
+        diffuseColor.rgb = mix(sat * 0.62, texMod, 0.8) * micro;`,
+      )
+      .replace(
+        "#include <roughnessmap_fragment>",
+        `#include <roughnessmap_fragment>
+        float slopeFW = 1.0 - clamp(dot(normalize(vWorldNFW), vec3(0.0, 1.0, 0.0)), 0.0, 1.0);
+        float elevFW = vElevFW;
+        float lumFW = length(diffuseColor.rgb) * 0.577;
+        float snowLookFW = smoothstep(0.72, 0.9, lumFW);
+        float snowFW = clamp(smoothstep(2800.0, 4200.0, elevFW) * (0.35 + 0.65 * snowLookFW), 0.0, 1.0);
+        float rockFW = smoothstep(0.28, 0.7, slopeFW) * (1.0 - snowFW);
+        float sandFW = smoothstep(0.0, 250.0, elevFW) * (1.0 - smoothstep(700.0, 1400.0, elevFW)) * (1.0 - rockFW) * (1.0 - snowFW);
+        float grassFW = (1.0 - rockFW) * (1.0 - snowFW) * (1.0 - sandFW);
+        float dirtFW = max(0.0, 1.0 - max(max(snowFW, rockFW), max(sandFW, grassFW)));
+        float sumFW = snowFW + rockFW + sandFW + grassFW + dirtFW + 1e-5;
+        snowFW/=sumFW; rockFW/=sumFW; sandFW/=sumFW; grassFW/=sumFW; dirtFW/=sumFW;
+        float matRough = snowFW * 0.76 + rockFW * 0.93 + sandFW * 0.88 + grassFW * 0.98 + dirtFW * 0.9;
+        roughnessFactor = clamp(matRough, 0.05, 1.0);`,
+      );
+  };
   const ground = new THREE.Mesh(
     groundGeo,
-    new THREE.MeshStandardMaterial({
-      map: satTex,
-      vertexColors: true,
-      roughness: 0.9,
-      metalness: 0.03,
-      envMapIntensity: 0.28,
-    }),
+    groundMat,
   );
   ground.receiveShadow = true;
   scene.add(ground);
   const waterMat = new THREE.ShaderMaterial({
     transparent: true,
-    depthWrite: true,
+    depthWrite: false,
     fog: true,
     uniforms: THREE.UniformsUtils.merge([
       THREE.UniformsLib.fog,
@@ -526,14 +744,12 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         vec3 wp = (modelMatrix * vec4(position, 1.0)).xyz;
         vec2 d1 = normalize(flow + vec2(0.02, 0.01));
         vec2 d2 = normalize(vec2(-d1.y, d1.x) + vec2(0.05, -0.03));
-        vec2 d3 = normalize(d1 * 0.7 + d2 * 0.4);
-        float deep = smoothstep(0.12, 0.75, depth);
+        float deep = smoothstep(0.8, 14.0, depth);
         float t = uTime;
         float current = mix(1.35, 0.22, deep);
         vec3 nAcc = vec3(0.0, 1.0, 0.0);
         gerstner(wp, nAcc, d1, 38.0, mix(0.04, 0.14, deep), 0.7 + current, t, 0.45);
         gerstner(wp, nAcc, d2, 18.0, mix(0.025, 0.07, deep), 0.95 + current * 0.4, t, 0.4);
-        gerstner(wp, nAcc, d3, 9.5, mix(0.012, 0.035, deep), 1.15, t, 0.32);
         vCrest = clamp(nAcc.y, 0.0, 1.0);
         vN = normalize(vec3(-nAcc.x, 1.0, -nAcc.z));
         vWPos = wp;
@@ -566,31 +782,31 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         if (vWet < 0.5) discard;
         float t = uTime;
         vec2 fl = normalize(vFlow + vec2(0.02, 0.01));
-        vec2 cr = vec2(-fl.y, fl.x);
-        float current = mix(1.4, 0.25, smoothstep(0.08, 0.85, vDepth));
+        float meters = max(vDepth, 0.2);
+        float current = mix(1.4, 0.22, smoothstep(1.0, 14.0, meters));
         vec3 N = gerstN(normalize(vN), fl, 5.2, 0.028, 1.1 + current, t);
-        N = normalize(gerstN(N, cr, 2.8, 0.014, 1.5, t));
         vec3 V = normalize(uCam - vWPos);
         vec3 L = normalize(uSun);
         vec3 R = reflect(-V, N);
         float ndv = max(dot(N, V), 0.001);
         float F = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
-        float deep = smoothstep(0.08, 0.85, vDepth);
-        vec3 shoal = vec3(0.10, 0.16, 0.12);
-        vec3 river = vec3(0.045, 0.09, 0.08);
-        vec3 abyss = vec3(0.02, 0.045, 0.07);
-        vec3 absorb = mix(shoal, mix(river, abyss, smoothstep(0.35, 0.9, vDepth)), smoothstep(0.0, 0.4, vDepth));
-        vec3 col = absorb * (0.35 + 0.4 * exp(-vDepth * 2.4));
-        col = mix(col, mix(uSky * 0.22, uSky * 0.55, max(R.y, 0.0)), F * 0.42);
-        col += absorb * pow(max(dot(N, L), 0.0) * 0.5 + 0.5, 2.0) * 0.12;
+        float deep = smoothstep(0.6, 16.0, meters);
+        vec3 shoal = vec3(0.12, 0.28, 0.24);
+        vec3 river = vec3(0.04, 0.11, 0.12);
+        vec3 abyss = vec3(0.01, 0.03, 0.06);
+        vec3 absorb = mix(shoal, mix(river, abyss, smoothstep(3.0, 18.0, meters)), smoothstep(0.4, 8.0, meters));
+        vec3 col = absorb * (0.22 + 0.55 * exp(-meters * 0.18));
+        col = mix(col, mix(uSky * 0.18, uSky * 0.62, max(R.y, 0.0)), F * mix(0.28, 0.55, deep));
+        col += absorb * pow(max(dot(N, L), 0.0) * 0.5 + 0.5, 2.0) * 0.1;
         vec3 H = normalize(L + V);
         float nh = max(dot(N, H), 0.0);
-        col += pow(nh, mix(140.0, 320.0, deep)) * vec3(0.85, 0.9, 0.92) * (0.22 + F * 0.4);
-        float foam = clamp(smoothstep(0.14, 0.0, vDepth) * 0.7 + smoothstep(0.72, 0.98, vCrest) * 0.25, 0.0, 1.0);
+        col += pow(nh, mix(90.0, 280.0, deep)) * vec3(0.85, 0.92, 0.95) * (0.18 + F * 0.45);
+        float foam = clamp(smoothstep(1.2, 0.15, meters) * 0.75 + smoothstep(0.72, 0.98, vCrest) * 0.22, 0.0, 1.0);
         foam *= 0.5 + 0.5 * sin(dot(vWPos.xz, fl) * 6.0 - t * (2.4 + current));
-        col = mix(col, vec3(0.55, 0.62, 0.58), foam * 0.55);
-        float alpha = mix(0.92, mix(0.72, 0.9, deep), F * 0.4);
-        gl_FragColor = vec4(col, mix(alpha, 0.98, foam * 0.45));
+        col = mix(col, vec3(0.62, 0.7, 0.68), foam * 0.5);
+        float alpha = mix(0.45, 0.82, deep);
+        alpha = mix(alpha, 0.35 + F * 0.4, 0.55);
+        gl_FragColor = vec4(col, mix(alpha, 0.92, foam * 0.4));
         #include <fog_fragment>
       }
     `,
@@ -602,33 +818,30 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   let terrainOx = 0;
   let terrainOz = 0;
 
-  const rockMat = new THREE.MeshStandardMaterial({ color: 0x5c574c, roughness: 0.95, metalness: 0.05 });
-  const woodMat = new THREE.MeshStandardMaterial({ color: 0x4a3018, roughness: 0.95 });
-  const canopyMat = new THREE.MeshStandardMaterial({ color: 0x2d5a24, roughness: 0.92, metalness: 0.02 });
-  const grassMat = new THREE.MeshStandardMaterial({
-    color: 0x4a7a32,
-    roughness: 0.95,
-    side: THREE.DoubleSide,
-  });
-  const soilMat = new THREE.MeshStandardMaterial({ color: 0x5a4630, roughness: 0.98 });
-  const sandMat = new THREE.MeshStandardMaterial({ color: 0xc2a66a, roughness: 0.98 });
-  const snowMat = new THREE.MeshStandardMaterial({ color: 0xe8eef4, roughness: 0.92 });
-  const MAX_TREE = 220;
-  const MAX_GRASS = 520;
-  const MAX_DIRT = 140;
-  const MAX_SAND = 180;
-  const MAX_SNOW = 140;
-  const MAX_ROCK = 90;
+  const rockMat = new THREE.MeshLambertMaterial({ color: 0x5c574c });
+  const woodMat = new THREE.MeshLambertMaterial({ color: 0x4a3018 });
+  const canopyMat = new THREE.MeshLambertMaterial({ color: 0x2d5a24 });
+  const grassMat = new THREE.MeshLambertMaterial({ color: 0x4a7a32 });
+  const soilMat = new THREE.MeshLambertMaterial({ color: 0x5a4630 });
+  const sandMat = new THREE.MeshLambertMaterial({ color: 0xc2a66a });
+  const snowMat = new THREE.MeshLambertMaterial({ color: 0xe8eef4 });
+  const MAX_TREE = 90;
+  const MAX_GRASS = 180;
+  const MAX_DIRT = 50;
+  const MAX_SAND = 60;
+  const MAX_SNOW = 50;
+  const MAX_ROCK = 40;
   const treeTrunk = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.16, 0.28, 3.4, 5), woodMat, MAX_TREE);
-  const treeCanopy = new THREE.InstancedMesh(new THREE.SphereGeometry(1.35, 6, 5), canopyMat, MAX_TREE);
-  const grassIm = new THREE.InstancedMesh(new THREE.ConeGeometry(0.16, 0.55, 4), grassMat, MAX_GRASS);
+  const treeCanopy = new THREE.InstancedMesh(new THREE.SphereGeometry(1.35, 5, 4), canopyMat, MAX_TREE);
+  const grassIm = new THREE.InstancedMesh(new THREE.ConeGeometry(0.16, 0.55, 3), grassMat, MAX_GRASS);
   const dirtIm = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.22, 0), soilMat, MAX_DIRT);
   const sandIm = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.28, 0), sandMat, MAX_SAND);
   const snowIm = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.32, 0), snowMat, MAX_SNOW);
   const rockIm = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.45, 0), rockMat, MAX_ROCK);
   for (const m of [treeTrunk, treeCanopy, grassIm, dirtIm, sandIm, snowIm, rockIm]) {
-    m.frustumCulled = false;
-    m.castShadow = m === treeTrunk || m === treeCanopy || m === rockIm;
+    m.frustumCulled = true;
+    m.castShadow = m === treeTrunk;
+    m.receiveShadow = false;
     scene.add(m);
   }
   const scatterDummy = new THREE.Object3D();
@@ -650,14 +863,16 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     scatterX = px;
     scatterZ = pz;
     lastScatterAt = performance.now();
+    treeTrunk.count = treeCanopy.count = grassIm.count = dirtIm.count = sandIm.count = snowIm.count = rockIm.count = 0;
+    return;
     let nt = 0;
     let ng = 0;
     let nd = 0;
     let ns = 0;
     let nw = 0;
     let nr = 0;
-    const CELL = 6.5;
-    const R = 78;
+    const CELL = 8;
+    const R = 48;
     const cx0 = Math.floor((px - R) / CELL);
     const cx1 = Math.floor((px + R) / CELL);
     const cz0 = Math.floor((pz - R) / CELL);
@@ -682,7 +897,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
           setInst(treeCanopy, nt, x, t.h + 3.5 * s, z, s, ry);
           nt++;
         }
-        if (green && ng < MAX_GRASS && h < 0.88) {
+        if (green && ng < MAX_GRASS && h < 0.42) {
           setInst(grassIm, ng, x, t.h + 0.22, z, 0.8 + hash01(cx, 9.2) * 1.1, hash01(cz, 3) * 6);
           ng++;
         }
@@ -717,6 +932,9 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     sandIm.instanceMatrix.needsUpdate = true;
     snowIm.instanceMatrix.needsUpdate = true;
     rockIm.instanceMatrix.needsUpdate = true;
+    for (const m of [treeTrunk, treeCanopy, grassIm, dirtIm, sandIm, snowIm, rockIm]) {
+      m.computeBoundingSphere();
+    }
   };
 
   const apMat = new THREE.MeshStandardMaterial({ color: 0x9aa3ad, roughness: 0.55, metalness: 0.2 });
@@ -959,7 +1177,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     bodyYaw = lerpAng(bodyYaw, wantYaw, 0.2);
     playerMesh.rotation.y = bodyYaw;
     playerMesh.scale.y = p.crouching ? 0.72 : 1;
-    playerMesh.visible = p.alive;
+    playerMesh.visible = p.alive && world.spawned;
     hero.setHurt(p.hurtTimer > 0);
     waterMat.uniforms.uTime.value = world.time;
     waterMat.uniforms.uCam.value.copy(camera.position);
@@ -978,6 +1196,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     } else if (moved) {
       scatterAround(p.pos.x, p.pos.y);
     }
+    tickSat(p.pos.x, p.pos.y);
 
     syncEquippedVisuals(world);
 
@@ -1115,7 +1334,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       camera.lookAt(_tpLook);
     }
 
-    flash.intensity = world.flashlightOn && p.alive ? 2.4 : 0;
+    flash.intensity = world.flashlightOn && p.alive ? 10.4 : 0;
     if (world.flashlightOn && p.alive) {
       if (firstPerson) {
         flash.position.copy(camera.position);
@@ -1275,6 +1494,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   }
 
   function dispose(): void {
+    groundMat.dispose();
     renderer.dispose();
     renderer.domElement.remove();
   }

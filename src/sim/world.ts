@@ -31,7 +31,7 @@ export { BAG_COLS, BAG_ROWS } from "./bag";
  * Velocidad base del personaje (m/s por punto de stat `core.speed`).
  * Con speed=10 → ~3.1 m/s; luego se multiplica por el % aditivo de equipo y se capea.
  */
-const MOVE_SPEED_PER_STAT = 0.3;
+const MOVE_SPEED_PER_STAT = 0.3; // velocidad base del personaje (m/s por punto de core.speed; 10 → 3 m/s)
 const BASE_PLAYER_MAX_HP = 100;
 const BASE_PLAYER_MAX_ENERGY = 100;
 
@@ -143,6 +143,8 @@ export type WorldState = {
   chargeKind: ChargeKind;
   /** Cupos de únicos nombrados (mythic/legendary especiales). */
   uniqueDropCounts: Record<string, number>;
+  /** False hasta que el terreno/FPS están listos (pantalla de carga). */
+  spawned: boolean;
 };
 
 function vec(x: number, y: number): Vec2 {
@@ -294,6 +296,7 @@ export function createWorld(config: WorldConfig = { mapSize: 180, aiCount: 8, bu
     chargeAttack: false,
     chargeKind: "none",
     uniqueDropCounts: {},
+    spawned: false,
   };
 }
 

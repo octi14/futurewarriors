@@ -1,11 +1,15 @@
 /** Escala horizontal 1:4 respecto de la Tierra (PLAN) - 1:10 para el terreno real. */
-export const WORLD_SCALE = 1 / 40;
+export const WORLD_SCALE = 1 / 8;
 /** Relieve visual (metros reales → altura de juego). */
-const VERT = WORLD_SCALE * 0.9;
+const VERT = WORLD_SCALE * 1;
 const M_PER_DEG = 111_320;
-const TILE_Z = 12;
+const TILE_Z = 12; // 12 es el nivel de zoom más alto para el terreno real
+const MAPBOX_TOKEN = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env?.VITE_MAPBOX_TOKEN ?? "";
+const TERRAIN_PROVIDER = MAPBOX_TOKEN ? "mapbox-terrain-rgb" : "terrarium";
 const TILE_URL = (z: number, x: number, y: number) =>
-  `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
+  TERRAIN_PROVIDER === "mapbox-terrain-rgb"
+    ? `https://api.mapbox.com/v4/mapbox.terrain-rgb/${z}/${x}/${y}.pngraw?access_token=${MAPBOX_TOKEN}`
+    : `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
 
 let originLat = 0;
 let originLon = 0;
@@ -26,6 +30,10 @@ export function terrainDirty(): boolean {
   const d = dirty;
   dirty = false;
   return d;
+}
+
+export function terrainBusy(): boolean {
+  return loading.size > 0 || satwLoading.size > 0;
 }
 
 export function gameToLatLon(x: number, z: number): { lat: number; lon: number } {
@@ -61,7 +69,10 @@ function topoWater(r: number, g: number, b: number): boolean {
 
 function imgWater(r: number, g: number, b: number): boolean {
   const lum = 0.3 * r + 0.59 * g + 0.11 * b;
-  return b - r > 12 && b >= g - 6 && lum < 140 && b > 30 && r < 115;
+  const cool = b - r > 8 && b >= g - 8;
+  const dark = lum < 155 && r < 140;
+  const deepBlue = b > 55 && g > 45;
+  return cool && dark && deepBlue;
 }
 
 function requestSatWater(z: number, x: number, y: number): void {
@@ -146,7 +157,11 @@ function requestTile(z: number, x: number, y: number): void {
     const elev = new Float32Array(img.width * img.height);
     for (let i = 0; i < elev.length; i++) {
       const o = i * 4;
-      elev[i] = pix[o]! * 256 + pix[o + 1]! + pix[o + 2]! / 256 - 32768;
+      if (TERRAIN_PROVIDER === "mapbox-terrain-rgb") {
+        elev[i] = -10000 + (pix[o]! * 256 * 256 + pix[o + 1]! * 256 + pix[o + 2]!) * 0.1;
+      } else {
+        elev[i] = pix[o]! * 256 + pix[o + 1]! + pix[o + 2]! / 256 - 32768;
+      }
     }
     tiles.set(key, elev);
     loading.delete(key);
@@ -177,6 +192,15 @@ function sampleTile(z: number, lon: number, lat: number): number | null {
   return e00 * (1 - a) * (1 - b) + e10 * a * (1 - b) + e01 * (1 - a) * b + e11 * a * b;
 }
 
+function sampleTileFallback(lon: number, lat: number): number | null {
+  // Si no esta el tile fino todavia, usamos uno mas grueso para evitar huecos/picos.
+  for (let z = TILE_Z; z >= Math.max(6, TILE_Z - 4); z--) {
+    const e = sampleTile(z, lon, lat);
+    if (e != null) return e;
+  }
+  return null;
+}
+
 function waitTile(z: number, lon: number, lat: number): Promise<number> {
   return new Promise((resolve) => {
     const t0 = Date.now();
@@ -199,7 +223,7 @@ function waitTile(z: number, lon: number, lat: number): Promise<number> {
 /** Metros reales (DEM). */
 export function elevationMeters(x: number, z: number): number {
   const { lat, lon } = gameToLatLon(x, z);
-  return sampleTile(TILE_Z, lon, lat) ?? 0;
+  return sampleTileFallback(lon, lat) ?? 0;
 }
 
 export function latLonToGame(lat: number, lon: number): { x: number; z: number } {
@@ -210,7 +234,7 @@ export function latLonToGame(lat: number, lon: number): { x: number; z: number }
 
 function elevAt(x: number, z: number): number | null {
   const { lat, lon } = gameToLatLon(x, z);
-  return sampleTile(TILE_Z, lon, lat);
+  return sampleTileFallback(lon, lat);
 }
 
 type Seg = { ax: number; az: number; bx: number; bz: number; hw: number; fx: number; fz: number };
@@ -305,14 +329,14 @@ function queryWater(x: number, z: number): {
   flowZ: number;
 } {
   for (const r of rings) {
-    if (inRing(x, z, r)) return { water: true, bank: false, carve: 1.15, depth: 1, flowX: 0.04, flowZ: 0.02 };
+    if (inRing(x, z, r)) return { water: true, bank: false, carve: 3.4, depth: 1, flowX: 0.04, flowZ: 0.02 };
   }
   const n = nearestSeg(x, z);
   if (!n) return { water: false, bank: false, carve: 0, depth: 0, flowX: 0, flowZ: 1 };
   const { s, d } = n;
   if (d <= s.hw) {
     const depth = Math.max(0.15, 1 - d / s.hw);
-    return { water: true, bank: false, carve: 0.55 + depth * 0.95, depth, flowX: s.fx, flowZ: s.fz };
+    return { water: true, bank: false, carve: 1.15 + depth * 2.1, depth, flowX: s.fx, flowZ: s.fz };
   }
   if (d <= s.hw * 2.4) {
     const u = 1 - (d - s.hw) / (s.hw * 1.4);
@@ -470,22 +494,44 @@ export function sampleTerrain(x: number, z: number): {
     flowX /= fl;
     flowZ /= fl;
   }
-  if (elev <= 0) {
-    return { h: -4.2, water: true, elev, flowX: flowX || 0.2, flowZ: flowZ || 0.35, depth: 1, surface: -0.18 };
+  const ocean = elev <= 0 || (elev < 12 && satW >= 0.52 && !wq.water);
+  if (ocean) {
+    const bedM = elev < 0 ? elev : -(2 + satW * 18);
+    const h = bedM * VERT;
+    const surface = 0.04;
+    return {
+      h,
+      water: true,
+      elev,
+      flowX: flowX || 0.18,
+      flowZ: flowZ || 0.31,
+      depth: surface - h,
+      surface,
+    };
   }
-  const satLake = !wq.water && satW >= 0.65 && elev < 450;
+  const satLake = !wq.water && satW >= 0.48 && elev < 650;
   const water = wq.water || satLake;
-  const depth = wq.water ? wq.depth : satLake ? Math.max(0.35, Math.min(1, 1 - elev / 90)) : 0;
-  const carve = wq.water || wq.bank ? wq.carve : satLake ? 0.5 + depth * 0.75 : 0;
+  const depth01 = wq.water ? wq.depth : satLake ? Math.max(0.35, Math.min(1, 1 - elev / 90)) : 0;
+  const carve = wq.water || wq.bank ? wq.carve : satLake ? 1.6 + depth01 * 2.2 : 0;
   const surface = elev * VERT;
   const h = water || wq.bank ? surface - carve : surface;
-  const waterY = water ? surface - 0.18 : surface;
+  const waterY = water ? surface - 0.08 : surface;
+  const depth = water ? Math.max(0.35, surface - h) : 0;
   return { h, water, elev, flowX, flowZ, depth, surface: waterY };
+}
+
+export async function pickFixedOrigin(lat: number, lon: number): Promise<{ lat: number; lon: number; elev: number }> {
+  setOrigin(lat, lon);
+  const elev = await waitTile(TILE_Z, lon, lat);
+  const around = gameToLatLon(40, 40);
+  sampleTile(TILE_Z, around.lon, around.lat);
+  sampleTile(TILE_Z, lon, lat);
+  return { lat, lon, elev };
 }
 
 export async function pickRandomLandOrigin(): Promise<{ lat: number; lon: number; elev: number }> {
   for (let i = 0; i < 48; i++) {
-    const lat = Math.random() * 100 - 50;
+    const lat = Math.random() * 100 - 30; 
     const lon = Math.random() * 360 - 180;
     const elev = await waitTile(TILE_Z, lon, lat);
     if (elev > 8 && elev < 3800) {

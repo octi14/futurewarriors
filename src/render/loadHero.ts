@@ -3,7 +3,6 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
 import { clone as cloneSkinned } from "three/examples/jsm/utils/SkeletonUtils.js";
 import type { GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { evalClip, getAnimClips, pickSavedClip, poseToOverlay } from "../animEditor";
 import type { CombatAnimKind } from "../shared/types";
 import type { AiBodyHandle } from "./aiBody";
 
@@ -495,9 +494,7 @@ export async function createHero(): Promise<HeroHandle> {
   const slashVariants = [slashA, slashB, slashC];
   let activeSlash = slashA;
   let lastAnim: CombatAnimKind = "slash";
-  let lastU = 0;
   let lastVariant = 0;
-  let lastBlocking = false;
 
   function resetHandGrip(): void {
     handGrip.position.set(handGripRest.px, handGripRest.py, handGripRest.pz);
@@ -646,7 +643,7 @@ export async function createHero(): Promise<HeroHandle> {
    * Overlay procedural en brazos (tras el mixer).
    * AJUSTE MANUAL: números de rotación abajo = pose de cada estilo.
    */
-  function applyArmOverlay(anim: CombatAnimKind | "idle" | "onehand", u: number, blocking: boolean): void {
+  function _applyArmOverlay(anim: CombatAnimKind | "idle" | "onehand", u: number, blocking: boolean): void {
     if (!upperArmR || !upperArmL) return;
     const pulse = Math.sin(Math.min(1, u) * Math.PI);
 
@@ -865,11 +862,9 @@ export async function createHero(): Promise<HeroHandle> {
     placeLeftHandOnHilt();
   }
 
-  function applyCombat(u: number, anim: CombatAnimKind, blocking = false, variant = 0): void {
+  function applyCombat(_u: number, anim: CombatAnimKind, _blocking = false, variant = 0): void {
     lastAnim = anim;
-    lastU = u;
     lastVariant = variant;
-    lastBlocking = blocking;
   }
 
   function applySlash(u: number, variant = 0): void {
@@ -891,13 +886,12 @@ export async function createHero(): Promise<HeroHandle> {
     swinging: boolean,
     running = false,
     stance: CombatAnimKind | "idle" | "onehand" = "idle",
-    activelyBlocking = false,
-    locoScale = 1,
-    locFwd = 1,
-    locStrafe = 0,
+    _activelyBlocking = false,
+    _locoScale = 1,
+    _locFwd = 1,
+    _locStrafe = 0,
     airborne = false,
   ): void {
-    if (!activelyBlocking) lastBlocking = false;
     if (swinging) {
       idle.weight = 0;
       walk.weight = 0;

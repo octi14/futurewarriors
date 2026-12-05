@@ -97,7 +97,7 @@ let combatAnim: CombatAnimKind = "slash";
 let twoHandStance = false;
 let autoSpin = false;
 const STRIDE = 0.72;
-const WALK_SPEED = 3.1;
+const WALK_SPEED = 5;
 
 function asTwoHand(item: ItemInstance): ItemInstance {
   if (item.kind === "sword") {
