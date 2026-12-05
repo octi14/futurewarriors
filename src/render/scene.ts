@@ -27,7 +27,7 @@ import {
   type EquipMeshes,
 } from "./equipAttach";
 import { buildItemMesh, buildProjectileMesh, disposeObject3D, preloadFixedWeapons, setWeaponJet, tickHangChains } from "./itemMesh";
-import { createHero, makeLookalike, makePeerHero, type HeroHandle } from "./loadHero";
+import { createHero, makePeerHero, type HeroHandle } from "./loadHero";
 import { emptyEquipment } from "../sim/world";
 import type { Equipment } from "../shared/types";
 
@@ -1099,30 +1099,6 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   hero.root.rotation.y = Math.PI;
   playerMesh.add(hero.root);
 
-  // Pool de cazadores lookalike: cloneSkinned es caro; reciclar evita hitch al matar/respawn.
-  const lookalikePool: AiBodyHandle[] = [];
-  for (let i = 0; i < 10; i++) {
-    const h = makeLookalike();
-    h.root.visible = false;
-    lookalikePool.push(h);
-  }
-  function acquireLookalike(): AiBodyHandle {
-    // Preferir pool; cloneSkinned síncrono solo si se agotó (raro).
-    const h = lookalikePool.pop() ?? makeLookalike();
-    h.root.visible = true;
-    h.root.rotation.x = 0;
-    h.update(0, 0, false, 0, false, 0, 1);
-    if (!h.root.parent) scene.add(h.root);
-    return h;
-  }
-  function releaseLookalike(h: AiBodyHandle): void {
-    scene.remove(h.root);
-    h.root.visible = false;
-    h.root.rotation.x = 0;
-    h.update(0, 0, false, 0, false, 0, 1);
-    lookalikePool.push(h);
-  }
-
   let peersList: PeerPos[] = [];
   type PeerVis = {
     hero: HeroHandle;
@@ -1276,20 +1252,13 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     renderer.setSize(w, h, false);
   }
 
-  const aiIsBug = new Map<string, boolean>();
-
-  function ensureAi(id: string, bug: boolean): AiBodyHandle {
+  function ensureAi(id: string): AiBodyHandle {
     let h = aiMeshes.get(id);
     if (!h) {
-      if (bug) {
-        h = createAiBody(0x3d6b32);
-        h.root.scale.setScalar(0.62);
-      } else {
-        h = acquireLookalike();
-      }
+      h = createAiBody(0x3d6b32);
+      h.root.scale.setScalar(0.62);
       scene.add(h.root);
       aiMeshes.set(id, h);
-      aiIsBug.set(id, bug);
     }
     return h;
   }
@@ -1546,10 +1515,11 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
 
     const presentIds = new Set<string>();
     for (const ai of world.ais) {
+      if (ai.role === "hunter") continue;
       const show = world.spawned && (ai.alive || ai.deathTimer > 0);
       if (!show) continue;
       presentIds.add(ai.id);
-      const body = ensureAi(ai.id, ai.role !== "hunter");
+      const body = ensureAi(ai.id);
       body.root.visible = true;
       body.root.position.x = ai.pos.x;
       body.root.position.y = sampleTerrain(ai.pos.x, ai.pos.y).h;
@@ -1657,15 +1627,9 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     }
     for (const [id, body] of aiMeshes) {
       if (!presentIds.has(id)) {
-        if (aiIsBug.get(id)) {
-          scene.remove(body.root);
-          body.dispose();
-        } else {
-          // Cazador: devolver al pool (no dispose/clone en el kill/respawn)
-          releaseLookalike(body);
-        }
+        scene.remove(body.root);
+        body.dispose();
         aiMeshes.delete(id);
-        aiIsBug.delete(id);
       }
     }
 

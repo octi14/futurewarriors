@@ -1,6 +1,5 @@
 const WORLD_SCALE = 1 / 20;
 const M_PER_DEG = 111_320;
-const AI_COUNT = 8;
 const BUG_COUNT = 22;
 const AI_SPAWN_MIN = 16;
 const AI_SPAWN_MAX = 58;
@@ -136,15 +135,13 @@ export function tickSharedWorld(doc, players, now = Date.now()) {
     return pGame.some((p) => dist(ag.x, ag.z, p.x, p.z) <= AI_DESPAWN_R);
   });
 
+  // Sin cazadores lookalike: solo bichos.
+  w.ais = w.ais.filter((a) => a.role !== "hunter");
+
   w.spawnTimer = (w.spawnTimer ?? AI_RESPAWN) - dt;
   if (w.spawnTimer <= 0) {
     w.spawnTimer = AI_RESPAWN * (0.7 + Math.random() * 0.6);
-    const hunters = w.ais.filter((a) => a.alive && a.role === "hunter").length;
-    const bugs = w.ais.filter((a) => a.alive && a.role !== "hunter").length;
-    if (hunters < AI_COUNT) {
-      const pos = spawnNear(players, oLat, oLon);
-      if (pos) w.ais.push(makeAi(pos.lat, pos.lon, "hunter"));
-    }
+    const bugs = w.ais.filter((a) => a.alive).length;
     if (bugs < BUG_COUNT) {
       const pos = spawnNear(players, oLat, oLon);
       if (pos) w.ais.push(makeAi(pos.lat, pos.lon, "bug"));

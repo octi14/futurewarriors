@@ -4,7 +4,6 @@ import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.j
 import { clone as cloneSkinned } from "three/examples/jsm/utils/SkeletonUtils.js";
 import type { GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
 import type { CombatAnimKind } from "../shared/types";
-import type { AiBodyHandle } from "./aiBody";
 
 export type HeroHandle = {
   root: THREE.Group;
@@ -93,51 +92,6 @@ function loadPunchGltf(): Promise<GLTF> {
     punchGltf = loader.loadAsync("/models/anims/punch.glb");
   }
   return punchGltf;
-}
-
-/** Misma malla y piel que el jugador. Llamar después de createHero. */
-export function makeLookalike(): AiBodyHandle {
-  if (!styledHuman) throw new Error("makeLookalike antes de createHero");
-  const model = cloneSkinned(styledHuman);
-  const mats: THREE.MeshStandardMaterial[] = [];
-  model.traverse((o) => {
-    if (!(o instanceof THREE.Mesh)) return;
-    const list = Array.isArray(o.material) ? o.material : [o.material];
-    const cloned = list.map((m) => m.clone());
-    o.material = Array.isArray(o.material) ? cloned : cloned[0]!;
-    for (const m of cloned) if (m instanceof THREE.MeshStandardMaterial) mats.push(m);
-  });
-  const root = new THREE.Group();
-  root.add(model);
-  const mixer = new THREE.AnimationMixer(model);
-  const clip = (names: string[]) => {
-    const found = humanClips.find((a) => names.includes(a.name)) ?? humanClips[0];
-    return mixer.clipAction(found!);
-  };
-  const idle = clip(["Man_Idle", "Man_Standing"]);
-  const walk = clip(["Man_Walk"]);
-  idle.play();
-  walk.play();
-  idle.weight = 1;
-  walk.weight = 0;
-  return {
-    root,
-    update(dt, _walkPhase, moving, _swingU, hurt, deathU = 0, fade = 1) {
-      walk.weight = THREE.MathUtils.damp(walk.weight, moving ? 1 : 0, 12, dt);
-      idle.weight = THREE.MathUtils.damp(idle.weight, moving ? 0 : 1, 12, dt);
-      mixer.update(dt);
-      root.rotation.x = deathU * 1.35;
-      for (const m of mats) {
-        m.transparent = fade < 0.99;
-        m.opacity = fade;
-        m.emissive.setHex(hurt ? 0x3a1010 : 0);
-      }
-    },
-    dispose() {
-      mixer.stopAllAction();
-      for (const m of mats) m.dispose();
-    },
-  };
 }
 
 /** Peer online: héroe clon con grips de equipo. */

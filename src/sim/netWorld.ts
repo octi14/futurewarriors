@@ -120,6 +120,7 @@ export function applyNetSnapshot(world: WorldState, ais: NetAi[], loot: NetLoot[
   const now = performance.now();
   const seen = new Set<string>();
   for (const n of ais) {
+    if (n.role === "hunter") continue;
     if (!Number.isFinite(n.lat) || !Number.isFinite(n.lon)) continue;
     seen.add(n.id);
     const gp = latLonToGame(n.lat, n.lon);

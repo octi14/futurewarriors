@@ -1271,9 +1271,7 @@ function updateAi(world: WorldState, dt: number): void {
   world.aiSpawnTimer -= dt;
   if (world.aiSpawnTimer <= 0 && world.spawned && world.player.alive) {
     world.aiSpawnTimer = AI_RESPAWN_INTERVAL * (0.7 + Math.random() * 0.6);
-    const hunters = world.ais.filter((a) => a.alive && a.role === "hunter").length;
     const bugs = world.ais.filter((a) => a.alive && a.role !== "hunter").length;
-    if (hunters < world.config.aiCount) spawnRole(world, "hunter");
     if (bugs < world.config.bugCount) spawnRole(world, "bug");
   }
 

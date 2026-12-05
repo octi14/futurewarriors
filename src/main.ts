@@ -112,7 +112,7 @@ if (spawnMode === "andes-once") {
   await pickRandomLandOrigin();
 }
 
-const world = createWorld({ mapSize: 80, aiCount: 1, bugCount: 4 });
+const world = createWorld({ mapSize: 80, aiCount: 0, bugCount: 4 });
 applyInventory(world, user.inventory);
 
 const hud = bindHud({
