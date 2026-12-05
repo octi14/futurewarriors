@@ -10,8 +10,8 @@ import {
   tickSharedWorld,
 } from "./worldSim.js";
 
-async function loadOnlinePlayers(db) {
-  const cutoff = new Date(Date.now() - 8000);
+async function loadOnlinePlayers(db, selfUsername) {
+  const cutoff = new Date(Date.now() - 15_000);
   const docs = await db
     .collection("users")
     .find(
@@ -19,31 +19,35 @@ async function loadOnlinePlayers(db) {
       { projection: { username: 1, lat: 1, lon: 1, _id: 0 } },
     )
     .toArray();
-  return docs.filter((d) => Number.isFinite(d.lat) && Number.isFinite(d.lon));
+  const players = docs.filter((d) => Number.isFinite(d.lat) && Number.isFinite(d.lon));
+  if (selfUsername && !players.some((p) => p.username === selfUsername)) {
+    const self = await db.collection("users").findOne(
+      { username: selfUsername, lat: { $ne: null }, lon: { $ne: null } },
+      { projection: { username: 1, lat: 1, lon: 1, _id: 0 } },
+    );
+    if (self && Number.isFinite(self.lat) && Number.isFinite(self.lon)) players.push(self);
+  }
+  return players;
 }
 
-async function loadAndTickWorld(db) {
+async function loadAndTickWorld(db, selfUsername) {
   const col = db.collection("world");
   let doc = (await col.findOne({ _id: "main" })) || emptyWorld();
-  const players = await loadOnlinePlayers(db);
+  const players = await loadOnlinePlayers(db, selfUsername);
   const next = tickSharedWorld(doc, players);
-  // Evitar write en cada poll si no pasó tiempo real de sim.
-  const prevSim = Number(doc.simAt) || 0;
-  if (next.simAt - prevSim >= 80) {
-    await col.updateOne(
-      { _id: "main" },
-      {
-        $set: {
-          ais: next.ais,
-          loot: next.loot,
-          spawnTimer: next.spawnTimer,
-          simAt: next.simAt,
-          pendingDmg: next.pendingDmg,
-        },
+  await col.updateOne(
+    { _id: "main" },
+    {
+      $set: {
+        ais: next.ais,
+        loot: next.loot,
+        spawnTimer: next.spawnTimer,
+        simAt: next.simAt,
+        pendingDmg: next.pendingDmg,
       },
-      { upsert: true },
-    );
-  }
+    },
+    { upsert: true },
+  );
   return next;
 }
 
@@ -172,7 +176,7 @@ export async function handlePeers(req, res) {
         { projection: { username: 1, lat: 1, lon: 1, inventory: 1, motion: 1, _id: 0 } },
       )
       .toArray();
-    const world = await loadAndTickWorld(db);
+    const world = await loadAndTickWorld(db, user.sub);
     const damage = takePendingDamage(world, user.sub);
     if (damage > 0) {
       await db.collection("world").updateOne(
@@ -208,7 +212,7 @@ export async function handleWorldHit(req, res) {
       return;
     }
     const db = await getDb();
-    const world = await loadAndTickWorld(db);
+    const world = await loadAndTickWorld(db, user.sub);
     const result = applyHit(world, {
       aiId: String(req.body?.aiId || ""),
       damage: Number(req.body?.damage),
@@ -246,7 +250,7 @@ export async function handleWorldPickup(req, res) {
       return;
     }
     const db = await getDb();
-    const world = await loadAndTickWorld(db);
+    const world = await loadAndTickWorld(db, user.sub);
     const result = applyPickup(world, {
       lootId: String(req.body?.lootId || ""),
       username: user.sub,
@@ -274,7 +278,7 @@ export async function handleWorldDrop(req, res) {
     const lon = Number(req.body?.lon);
     const item = req.body?.item;
     const db = await getDb();
-    const world = await loadAndTickWorld(db);
+    const world = await loadAndTickWorld(db, user.sub);
     const result = applyDrop(world, { lat, lon, item, username: user.sub });
     await db.collection("world").updateOne(
       { _id: "main" },

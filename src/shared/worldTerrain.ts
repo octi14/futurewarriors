@@ -398,10 +398,10 @@ export function ensureOsmWater(ox: number, oz: number, _tile: number): void {
   const e = Math.max(...pts.map((p) => p.lon));
   const bb = `${s},${w},${n},${e}`;
   const q = `[out:json][timeout:25][maxsize:12000000];(way["natural"="water"](${bb});way["natural"="bay"](${bb});way["natural"="wetland"](${bb});way["landuse"="reservoir"](${bb});way["landuse"="basin"](${bb});way["waterway"~"^(river|riverbank|canal|stream)$"](${bb});relation["natural"="water"](${bb});relation["waterway"="riverbank"](${bb}););out geom qt;`;
-  void fetch("https://overpass-api.de/api/interpreter", {
+  void fetch("/api/overpass", {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
-    body: `data=${encodeURIComponent(q)}`,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ data: q }),
   })
     .then((r) => {
       if (!r.ok) throw new Error(String(r.status));

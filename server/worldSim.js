@@ -71,8 +71,8 @@ function emptyWorld() {
     _id: "main",
     ais: [],
     loot: [],
-    spawnTimer: AI_RESPAWN,
-    simAt: Date.now(),
+    spawnTimer: 0,
+    simAt: 0,
     pendingDmg: {},
   };
 }
@@ -138,13 +138,16 @@ export function tickSharedWorld(doc, players, now = Date.now()) {
   // Sin cazadores lookalike: solo bichos.
   w.ais = w.ais.filter((a) => a.role !== "hunter");
 
-  w.spawnTimer = (w.spawnTimer ?? AI_RESPAWN) - dt;
+  w.spawnTimer = (w.spawnTimer ?? 0) - dt;
   if (w.spawnTimer <= 0) {
-    w.spawnTimer = AI_RESPAWN * (0.7 + Math.random() * 0.6);
-    const bugs = w.ais.filter((a) => a.alive).length;
-    if (bugs < BUG_COUNT) {
+    w.spawnTimer = AI_RESPAWN * (0.55 + Math.random() * 0.5);
+    let bugs = w.ais.filter((a) => a.alive).length;
+    let guard = 8;
+    while (bugs < BUG_COUNT && guard-- > 0) {
       const pos = spawnNear(players, oLat, oLon);
-      if (pos) w.ais.push(makeAi(pos.lat, pos.lon, "bug"));
+      if (!pos) break;
+      w.ais.push(makeAi(pos.lat, pos.lon, "bug"));
+      bugs++;
     }
   }
 
