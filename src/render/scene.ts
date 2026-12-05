@@ -29,6 +29,7 @@ import {
 import { buildItemMesh, buildProjectileMesh, disposeObject3D, preloadFixedWeapons, setWeaponJet, tickHangChains } from "./itemMesh";
 import { createHero, makePeerHero, type HeroHandle } from "./loadHero";
 import { emptyEquipment } from "../sim/world";
+import { createNetSmooth, pushNetSample, tickNetSmooth, type NetSmoothState } from "../sim/netSmooth";
 import type { Equipment } from "../shared/types";
 
 export type RenderHandles = {
@@ -1104,15 +1105,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     hero: HeroHandle;
     meshes: EquipMeshes;
     equipKey: string;
-    x: number;
-    z: number;
-    yaw: number;
-    tx: number;
-    tz: number;
-    tyaw: number;
-    vx: number;
-    vz: number;
-    walkPhase: number;
+    smooth: NetSmoothState;
     attackSwing: number;
     attackSwingMax: number;
     combatAnim: CombatAnimKind;
@@ -1120,8 +1113,6 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     moving: boolean;
     running: boolean;
     blocking: boolean;
-    sampleAt: number;
-    ready: boolean;
   };
   const peerVis = new Map<string, PeerVis>();
   function setPeers(peers: PeerPos[]): void {
@@ -1132,20 +1123,17 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       const gp = latLonToGame(peer.lat, peer.lon);
       const vis = peerVis.get(peer.username);
       if (!vis) continue;
-      const dtNet = Math.max(0.016, (now - vis.sampleAt) / 1000);
-      if (vis.ready) {
-        vis.vx = (gp.x - vis.tx) / dtNet;
-        vis.vz = (gp.z - vis.tz) / dtNet;
-      }
-      vis.tx = gp.x;
-      vis.tz = gp.z;
-      vis.sampleAt = now;
       const m = peer.motion;
+      let yaw = vis.smooth.yaw;
+      let moving = vis.moving;
+      let running = vis.running;
       if (m) {
-        if (Number.isFinite(m.facing)) vis.tyaw = m.facing + Math.PI;
-        vis.moving = !!m.moving;
-        vis.running = !!m.running;
+        if (Number.isFinite(m.facing)) yaw = m.facing + Math.PI;
+        moving = !!m.moving;
+        running = !!m.running;
         vis.blocking = !!m.blocking;
+        vis.moving = moving;
+        vis.running = running;
         vis.attackSwingMax = Math.max(0.05, Number(m.attackSwingMax) || SLASH_DURATION);
         const swing = Math.max(0, Number(m.attackSwing) || 0);
         if (swing > vis.attackSwing + 0.02) vis.attackSwing = swing;
@@ -1153,11 +1141,14 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         if (typeof m.combatAnim === "string") vis.combatAnim = m.combatAnim as CombatAnimKind;
         if (Number.isFinite(m.slashVariant)) vis.slashVariant = m.slashVariant | 0;
       } else {
-        const spd = Math.hypot(vis.vx, vis.vz);
-        vis.moving = spd > 0.35;
-        vis.running = spd > 4.2;
-        if (spd > 0.35) vis.tyaw = Math.atan2(vis.vx, vis.vz) + Math.PI;
+        const spd = Math.hypot(vis.smooth.vx, vis.smooth.vz);
+        moving = spd > 0.35;
+        running = spd > 3.6;
+        if (spd > 0.35) yaw = Math.atan2(vis.smooth.vx, vis.smooth.vz) + Math.PI;
+        vis.moving = moving;
+        vis.running = running;
       }
+      pushNetSample(vis.smooth, { t: now, x: gp.x, z: gp.z, yaw, moving, running });
     }
   }
   function asEquipment(raw: unknown): Equipment {
@@ -1548,19 +1539,21 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
           mountEquipMeshes(heroP, meshes);
           scene.add(heroP.root);
           const m0 = peer.motion;
+          const yaw0 = (m0 && Number.isFinite(m0.facing) ? m0.facing : 0) + Math.PI;
+          const smooth = createNetSmooth(gp.x, gp.z, yaw0);
+          pushNetSample(smooth, {
+            t: now,
+            x: gp.x,
+            z: gp.z,
+            yaw: yaw0,
+            moving: !!m0?.moving,
+            running: !!m0?.running,
+          });
           vis = {
             hero: heroP,
             meshes,
             equipKey: "",
-            x: gp.x,
-            z: gp.z,
-            yaw: (m0 && Number.isFinite(m0.facing) ? m0.facing : 0) + Math.PI,
-            tx: gp.x,
-            tz: gp.z,
-            tyaw: (m0 && Number.isFinite(m0.facing) ? m0.facing : 0) + Math.PI,
-            vx: 0,
-            vz: 0,
-            walkPhase: 0,
+            smooth,
             attackSwing: Math.max(0, Number(m0?.attackSwing) || 0),
             attackSwingMax: Math.max(0.05, Number(m0?.attackSwingMax) || SLASH_DURATION),
             combatAnim: ((m0?.combatAnim as CombatAnimKind) || "slash"),
@@ -1568,33 +1561,16 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
             moving: !!m0?.moving,
             running: !!m0?.running,
             blocking: !!m0?.blocking,
-            sampleAt: now,
-            ready: true,
           };
           peerVis.set(peer.username, vis);
         }
-        // Dead reckoning: costa con velocidad + chase al target de red.
-        const age = Math.min(0.35, (now - vis.sampleAt) / 1000);
-        const predX = vis.tx + vis.vx * age;
-        const predZ = vis.tz + vis.vz * age;
-        const chase = 1 - Math.exp(-14 * dt);
-        vis.x += (predX - vis.x) * chase;
-        vis.z += (predZ - vis.z) * chase;
-        let dyaw = vis.tyaw - vis.yaw;
-        while (dyaw > Math.PI) dyaw -= Math.PI * 2;
-        while (dyaw < -Math.PI) dyaw += Math.PI * 2;
-        vis.yaw += dyaw * (1 - Math.exp(-10 * dt));
-        const spd = Math.hypot(vis.vx, vis.vz);
-        const coasting = age < 0.28 && spd > 0.25;
-        const moving = vis.moving || coasting || Math.hypot(predX - vis.x, predZ - vis.z) > 0.04;
-        const running = vis.running || spd > 4.2;
-        if (moving) vis.walkPhase += dt * (running ? 10.5 : 7.2) * Math.min(1.4, Math.max(0.55, spd / 3.1 || 1));
+        const { moving, running, spd } = tickNetSmooth(vis.smooth, now, dt);
         if (vis.attackSwing > 0) vis.attackSwing = Math.max(0, vis.attackSwing - dt);
         const swinging = vis.attackSwing > 0 && !vis.blocking;
-        const gh = sampleTerrain(vis.x, vis.z).h;
+        const gh = sampleTerrain(vis.smooth.x, vis.smooth.z).h;
         vis.hero.root.visible = true;
-        vis.hero.root.position.set(vis.x, gh, vis.z);
-        vis.hero.root.rotation.y = vis.yaw;
+        vis.hero.root.position.set(vis.smooth.x, gh, vis.smooth.z);
+        vis.hero.root.rotation.y = vis.smooth.yaw;
         if (swinging) {
           const u = 1 - Math.min(1, vis.attackSwing / vis.attackSwingMax);
           vis.hero.applyCombat(u, vis.combatAnim, false, vis.slashVariant);
@@ -1603,13 +1579,13 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         }
         vis.hero.update(
           dt,
-          vis.walkPhase,
+          vis.smooth.walkPhase,
           moving,
           swinging,
           running,
           vis.blocking ? "block" : vis.combatAnim,
           vis.blocking,
-          Math.max(0.55, Math.min(1.35, spd / 3.1 || 1)),
+          Math.max(0.55, Math.min(1.35, spd / 3.1 || (running ? 1.15 : 0.85))),
         );
         const eq = asEquipment(peer.equipment);
         const key = equipKey(eq);

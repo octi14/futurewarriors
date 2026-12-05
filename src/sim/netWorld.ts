@@ -4,23 +4,11 @@ import type { NetAi, NetLoot } from "../shared/api";
 import { worldDrop, worldHit, worldPickup } from "../shared/api";
 import type { Actor, ItemInstance, LootDrop, Vec2 } from "../shared/types";
 import type { WorldState } from "./world";
+import { createNetSmooth, pushNetSample, tickNetSmooth, type NetSmoothState } from "./netSmooth";
 
 const AI_CORPSE_TIME = 3.2;
 
-type AiSmooth = {
-  x: number;
-  z: number;
-  yaw: number;
-  tx: number;
-  tz: number;
-  tyaw: number;
-  vx: number;
-  vz: number;
-  sampleAt: number;
-  ready: boolean;
-};
-
-const aiSmooth = new Map<string, AiSmooth>();
+const aiSmooth = new Map<string, NetSmoothState>();
 const hitQ: {
   aiId: string;
   damage: number;
@@ -126,31 +114,21 @@ export function applyNetSnapshot(world: WorldState, ais: NetAi[], loot: NetLoot[
     if (!Number.isFinite(n.lat) || !Number.isFinite(n.lon)) continue;
     seen.add(n.id);
     const gp = latLonToGame(n.lat, n.lon);
+    const yaw = (n.facing || 0) + Math.PI;
     let sm = aiSmooth.get(n.id);
     if (!sm) {
-      sm = {
-        x: gp.x,
-        z: gp.z,
-        yaw: (n.facing || 0) + Math.PI,
-        tx: gp.x,
-        tz: gp.z,
-        tyaw: (n.facing || 0) + Math.PI,
-        vx: 0,
-        vz: 0,
-        sampleAt: now,
-        ready: true,
-      };
+      sm = createNetSmooth(gp.x, gp.z, yaw);
       aiSmooth.set(n.id, sm);
       world.ais.push(actorFromNet(n, { x: gp.x, y: gp.z }));
-    } else {
-      const dtNet = Math.max(0.016, (now - sm.sampleAt) / 1000);
-      sm.vx = (gp.x - sm.tx) / dtNet;
-      sm.vz = (gp.z - sm.tz) / dtNet;
-      sm.tx = gp.x;
-      sm.tz = gp.z;
-      sm.tyaw = (n.facing || 0) + Math.PI;
-      sm.sampleAt = now;
     }
+    pushNetSample(sm, {
+      t: now,
+      x: gp.x,
+      z: gp.z,
+      yaw,
+      moving: !!n.moving,
+      running: !!n.running,
+    });
     let local = world.ais.find((a) => a.id === n.id);
     if (!local) {
       local = actorFromNet(n, { x: sm.x, y: sm.z });
@@ -160,7 +138,7 @@ export function applyNetSnapshot(world: WorldState, ais: NetAi[], loot: NetLoot[
     local.maxHp = n.maxHp || n.hp;
     local.alive = !!n.alive;
     local.deathTimer = n.alive ? 0 : n.deathTimer || 0;
-    local.moving = !!n.moving || Math.hypot(sm.vx, sm.vz) > 0.35;
+    local.moving = !!n.moving;
     local.running = !!n.running;
     local.attackSwing = n.attackSwing || 0;
     local.attackCooldown = n.attackCooldown || 0;
@@ -168,8 +146,6 @@ export function applyNetSnapshot(world: WorldState, ais: NetAi[], loot: NetLoot[
     local.stunTimer = n.stunTimer || 0;
     local.speed = n.speed || local.speed;
     local.role = n.role === "hunter" ? "hunter" : "bug";
-    local.walkPhase = n.walkPhase || local.walkPhase;
-    local.facing = n.facing || local.facing;
   }
   world.ais = world.ais.filter((a) => seen.has(a.id));
   for (const id of [...aiSmooth.keys()]) {
@@ -207,23 +183,13 @@ export function smoothNetAis(world: WorldState, dt: number): void {
   for (const ai of world.ais) {
     const sm = aiSmooth.get(ai.id);
     if (!sm) continue;
-    const age = Math.min(0.35, (now - sm.sampleAt) / 1000);
-    const predX = sm.tx + sm.vx * age;
-    const predZ = sm.tz + sm.vz * age;
-    const chase = 1 - Math.exp(-14 * dt);
-    sm.x += (predX - sm.x) * chase;
-    sm.z += (predZ - sm.z) * chase;
-    let dyaw = sm.tyaw - sm.yaw;
-    while (dyaw > Math.PI) dyaw -= Math.PI * 2;
-    while (dyaw < -Math.PI) dyaw += Math.PI * 2;
-    sm.yaw += dyaw * (1 - Math.exp(-10 * dt));
+    const { moving, running } = tickNetSmooth(sm, now, dt);
     ai.pos.x = sm.x;
     ai.pos.y = sm.z;
     ai.facing = sm.yaw - Math.PI;
-    const spd = Math.hypot(sm.vx, sm.vz);
-    if (ai.moving && ai.alive) {
-      ai.walkPhase += dt * (ai.running ? 10.5 : 7.2) * Math.min(1.4, Math.max(0.55, spd / 3.1 || 1));
-    }
+    ai.moving = moving && ai.alive;
+    ai.running = running && ai.alive;
+    ai.walkPhase = sm.walkPhase;
     if (ai.attackSwing > 0) ai.attackSwing = Math.max(0, ai.attackSwing - dt);
   }
 }
