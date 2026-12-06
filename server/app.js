@@ -26,6 +26,8 @@ export function createApp() {
   app.post("/api/world/drop", (req, res) => void handleWorldDrop(req, res));
   app.post("/api/overpass", async (req, res) => {
     const mirrors = [
+      "https://overpass.osm.ch/api/interpreter",
+      "https://lz4.overpass-api.de/api/interpreter",
       "https://overpass.kumi.systems/api/interpreter",
       "https://overpass-api.de/api/interpreter",
       "https://overpass.openstreetmap.ru/cgi/interpreter",

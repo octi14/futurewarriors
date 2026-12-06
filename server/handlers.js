@@ -6,7 +6,6 @@ import {
   applyHit,
   applyPickup,
   emptyWorld,
-  takePendingDamage,
   tickSharedWorld,
 } from "./worldSim.js";
 
@@ -30,25 +29,75 @@ async function loadOnlinePlayers(db, selfUsername) {
   return players;
 }
 
+const TICK_MIN_MS = 180;
+
 async function loadAndTickWorld(db, selfUsername) {
   const col = db.collection("world");
-  let doc = (await col.findOne({ _id: "main" })) || emptyWorld();
+  const now = Date.now();
   const players = await loadOnlinePlayers(db, selfUsername);
-  const next = tickSharedWorld(doc, players);
-  await col.updateOne(
-    { _id: "main" },
+  const lockId = `${now}_${Math.random().toString(36).slice(2, 8)}`;
+
+  // Un solo tick a la vez: claim atómico con tickOwner.
+  await col.findOneAndUpdate(
     {
-      $set: {
-        ais: next.ais,
-        loot: next.loot,
-        spawnTimer: next.spawnTimer,
-        simAt: next.simAt,
-        pendingDmg: next.pendingDmg,
-      },
+      _id: "main",
+      $or: [{ simAt: { $lte: now - TICK_MIN_MS } }, { simAt: { $exists: false } }, { simAt: null }],
     },
+    { $set: { simAt: now, tickOwner: lockId } },
     { upsert: true },
   );
+  const cur = (await col.findOne({ _id: "main" })) || emptyWorld();
+  if (cur.tickOwner !== lockId) {
+    // Otro poll está tickeando / acaba de tickear.
+    return cur;
+  }
+
+  // dt usa el simAt previo: lo dejamos en cur pero tickSharedWorld recibe now y
+  // calcula contra el valor que había antes del claim — guardamos prev en el doc.
+  const prevSim = Number(cur.simAt) === now ? now - TICK_MIN_MS : Number(cur.simAt) || now - TICK_MIN_MS;
+  const base = { ...cur, simAt: prevSim };
+  const next = tickSharedWorld(base, players, now);
+  await persistWorldTick(col, next);
   return next;
+}
+
+async function persistWorldTick(col, next) {
+  const set = {
+    ais: next.ais,
+    loot: next.loot,
+    spawnTimer: next.spawnTimer,
+    simAt: next.simAt,
+    lastPlayerHitAt: next.lastPlayerHitAt || {},
+  };
+  await col.updateOne({ _id: "main" }, { $set: set }, { upsert: true });
+
+  // pending: solo setear si estaba 0 (no $inc ni overwrite de cobros)
+  for (const [u, v] of Object.entries(next.pendingDmg || {})) {
+    const n = Number(v) || 0;
+    if (n <= 0) continue;
+    await col.updateOne(
+      {
+        _id: "main",
+        $or: [
+          { [`pendingDmg.${u}`]: { $exists: false } },
+          { [`pendingDmg.${u}`]: 0 },
+          { [`pendingDmg.${u}`]: null },
+        ],
+      },
+      { $set: { [`pendingDmg.${u}`]: n } },
+    );
+  }
+}
+
+/** Cobra y borra el pending del usuario de forma atómica. */
+async function drainPendingDamage(db, username) {
+  const col = db.collection("world");
+  const prev = await col.findOneAndUpdate(
+    { _id: "main" },
+    { $unset: { [`pendingDmg.${username}`]: "" } },
+    { returnDocument: "before", upsert: true, includeResultMetadata: true },
+  );
+  return Number(prev?.value?.pendingDmg?.[username]) || 0;
 }
 
 const JWT_SECRET = process.env.JWT_SECRET || "fw-dev-secret";
@@ -177,13 +226,7 @@ export async function handlePeers(req, res) {
       )
       .toArray();
     const world = await loadAndTickWorld(db, user.sub);
-    const damage = takePendingDamage(world, user.sub);
-    if (damage > 0) {
-      await db.collection("world").updateOne(
-        { _id: "main" },
-        { $set: { pendingDmg: world.pendingDmg } },
-      );
-    }
+    const damage = await drainPendingDamage(db, user.sub);
     res.status(200).json({
       peers: docs
         .filter((d) => Number.isFinite(d.lat) && Number.isFinite(d.lon))
@@ -230,7 +273,6 @@ export async function handleWorldHit(req, res) {
           loot: world.loot,
           spawnTimer: world.spawnTimer,
           simAt: world.simAt,
-          pendingDmg: world.pendingDmg,
         },
       },
       { upsert: true },
@@ -257,7 +299,7 @@ export async function handleWorldPickup(req, res) {
     });
     await db.collection("world").updateOne(
       { _id: "main" },
-      { $set: { ais: world.ais, loot: world.loot, simAt: world.simAt, pendingDmg: world.pendingDmg } },
+      { $set: { ais: world.ais, loot: world.loot, simAt: world.simAt } },
       { upsert: true },
     );
     res.status(200).json(result);
@@ -282,7 +324,7 @@ export async function handleWorldDrop(req, res) {
     const result = applyDrop(world, { lat, lon, item, username: user.sub });
     await db.collection("world").updateOne(
       { _id: "main" },
-      { $set: { ais: world.ais, loot: world.loot, simAt: world.simAt, pendingDmg: world.pendingDmg } },
+      { $set: { ais: world.ais, loot: world.loot, simAt: world.simAt } },
       { upsert: true },
     );
     res.status(200).json(result);

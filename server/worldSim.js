@@ -74,6 +74,7 @@ function emptyWorld() {
     spawnTimer: 0,
     simAt: 0,
     pendingDmg: {},
+    lastPlayerHitAt: {},
   };
 }
 
@@ -110,7 +111,10 @@ export function tickSharedWorld(doc, players, now = Date.now()) {
   if (!Array.isArray(w.ais)) w.ais = [];
   if (!Array.isArray(w.loot)) w.loot = [];
   if (!w.pendingDmg || typeof w.pendingDmg !== "object") w.pendingDmg = {};
-  const dt = Math.min(MAX_TICK, Math.max(0, (now - (w.simAt || now)) / 1000));
+  if (!w.lastPlayerHitAt || typeof w.lastPlayerHitAt !== "object") w.lastPlayerHitAt = {};
+  // simAt ya lo fija el lock del handler; dt desde el valor previo del doc.
+  const prevSim = typeof w.simAt === "number" ? w.simAt : now;
+  const dt = Math.min(MAX_TICK, Math.max(0, (now - prevSim) / 1000));
   w.simAt = now;
   if (!players.length) {
     return w;
@@ -229,7 +233,12 @@ export function tickSharedWorld(doc, players, now = Date.now()) {
         const dmg = hunter ? 12 : 7;
         if (preyPlayer) {
           const u = preyPlayer.username;
-          w.pendingDmg[u] = (w.pendingDmg[u] || 0) + dmg;
+          const last = Number(w.lastPlayerHitAt[u]) || 0;
+          // 1 golpe / s max por jugador, y solo si no hay pending sin cobrar.
+          if (!(w.pendingDmg[u] > 0) && now - last >= 1000) {
+            w.pendingDmg[u] = dmg;
+            w.lastPlayerHitAt[u] = now;
+          }
         } else if (preyAi) {
           preyAi.hp = Math.max(0, (preyAi.hp || 0) - dmg);
           preyAi.hurtTimer = 0.25;

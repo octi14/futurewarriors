@@ -19,6 +19,9 @@ const hitQ: {
 }[] = [];
 
 let enabled = false;
+/** Evita reaplicar el mismo pendingDmg si el server lo reenvía por carrera. */
+let lastNetDmgAt = 0;
+let lastNetDmgAmt = 0;
 
 export function setNetShared(on: boolean): void {
   enabled = on;
@@ -167,11 +170,17 @@ export function applyNetSnapshot(world: WorldState, ais: NetAi[], loot: NetLoot[
     });
 
   if (damage > 0 && world.player.alive) {
-    world.player.hp = Math.max(0, world.player.hp - damage);
-    world.player.hurtTimer = 0.25;
-    if (world.player.hp <= 0) {
-      world.player.alive = false;
-      world.player.hp = 0;
+    const t = performance.now();
+    // Mismo monto en <950ms = eco del bug de pending; ignorar.
+    if (!(damage === lastNetDmgAmt && t - lastNetDmgAt < 950)) {
+      lastNetDmgAt = t;
+      lastNetDmgAmt = damage;
+      world.player.hp = Math.max(0, world.player.hp - damage);
+      world.player.hurtTimer = 0.25;
+      if (world.player.hp <= 0) {
+        world.player.alive = false;
+        world.player.hp = 0;
+      }
     }
   }
 }

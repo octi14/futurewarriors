@@ -112,7 +112,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     fpPitch = on ? -0.28 : -0.12;
     camera.fov = on ? 72 : 58;
     camera.near = on ? 0.045 : 0.18;
-    camera.far = 90000;
+    camera.far = 900000;
     camera.updateProjectionMatrix();
     hero.setFps(on);
   }
@@ -555,6 +555,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     }
   };
   let paintBusy = false;
+  let roadsNeedRedrape = false;
   let beginPaintGround = (_ox: number, _oz: number) => {};
   let tickPaintGround = () => {};
 
@@ -648,16 +649,19 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         "#include <common>",
         `#include <common>
         attribute float elev;
+        attribute float road;
         varying vec3 vWorldPosFW;
         varying vec3 vWorldNFW;
-        varying float vElevFW;`,
+        varying float vElevFW;
+        varying float vRoadFW;`,
       )
       .replace(
         "#include <worldpos_vertex>",
         `#include <worldpos_vertex>
         vWorldPosFW = worldPosition.xyz;
         vWorldNFW = normalize(mat3(modelMatrix) * normal);
-        vElevFW = elev;`,
+        vElevFW = elev;
+        vRoadFW = road;`,
       );
     sh.fragmentShader = sh.fragmentShader
       .replace(
@@ -666,6 +670,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         varying vec3 vWorldPosFW;
         varying vec3 vWorldNFW;
         varying float vElevFW;
+        varying float vRoadFW;
         uniform sampler2D uTexGrass;
         uniform sampler2D uTexRock;
         uniform sampler2D uTexSand;
@@ -710,7 +715,14 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         vec3 mats = mSnow * snow + mRock * rock + mSand * sand + mGrass * grass + mDirt * dirt + mTundra * tundra;
         float macro = 0.92 + (fwNoise(vWorldPosFW.xz * 0.04) - 0.5) * 0.14;
         // Materiales dominan; satélite solo da variación regional suave.
-        diffuseColor.rgb = mix(sat * 0.85, mats, 0.88) * macro;`,
+        diffuseColor.rgb = mix(sat * 0.85, mats, 0.88) * macro;
+        // Huella de carretera (attribute road) — visible sobre sat/mats.
+        float rd = clamp(vRoadFW, 0.0, 1.0);
+        if (rd > 0.05) {
+          vec3 track = mix(vec3(0.45, 0.36, 0.24), vec3(0.22, 0.22, 0.24), smoothstep(0.35, 0.95, rd));
+          float edge = smoothstep(0.05, 0.55, rd);
+          diffuseColor.rgb = mix(diffuseColor.rgb, track, edge * 0.92);
+        }`,
       )
       .replace(
         "#include <roughnessmap_fragment>",
@@ -867,20 +879,37 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   };
   tickPaintGround = () => {
     if (!paintBusy) return;
-    paintBusy = terrainLod.tickPaint(14_000);
+    const still = terrainLod.tickPaint(14_000);
+    if (paintBusy && !still) roadsNeedRedrape = true;
+    paintBusy = still;
   };
   beginPaintGround(0, 0);
   // Solo el anillo cercano en boot; el resto se pinta en sync() para no congelar.
   for (let i = 0; i < 8 && paintBusy; i++) tickPaintGround();
 
-  const roadMat = new THREE.MeshStandardMaterial({
-    color: 0x1c1e22,
-    roughness: 0.97,
-    metalness: 0.02,
+  // BasicMaterial: no se vuelven negras por normales/luz al drapear.
+  const roadMat = new THREE.MeshBasicMaterial({
+    color: 0x8a6e4a,
+    transparent: true,
+    opacity: 0.88,
+    depthWrite: true,
+    polygonOffset: true,
+    polygonOffsetFactor: -4,
+    polygonOffsetUnits: -4,
+  });
+  const roadMatPaved = new THREE.MeshBasicMaterial({
+    color: 0x4a4e54,
+    transparent: true,
+    opacity: 0.9,
+    depthWrite: true,
+    polygonOffset: true,
+    polygonOffsetFactor: -4,
+    polygonOffsetUnits: -4,
   });
   const roadGroup = new THREE.Group();
   scene.add(roadGroup);
   let lastUrbanEpoch = -1;
+  let lastRoadDrapeAt = 0;
 
   const buildRoadRibbon = (pts: { x: number; z: number }[], width: number): THREE.BufferGeometry | null => {
     if (pts.length < 2) return null;
@@ -900,15 +929,17 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       const nx = -tz;
       const nz = tx;
       const th = sampleTerrain(p.x, p.z);
-      const y = th.h + 0.08;
+      // Ligero offset; polygonOffset evita z-fight sin “levitar”.
+      const y = (th.water ? th.surface : th.h) + 0.18;
       pos.push(p.x + nx * half, y, p.z + nz * half);
       pos.push(p.x - nx * half, y, p.z - nz * half);
       if (i > 0) {
         const a = vi - 2;
-        idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+        idx.push(a, a + 1, vi, a + 1, vi + 1, vi);
       }
       vi += 2;
     }
+    if (vi < 4) return null;
     const geo = new THREE.BufferGeometry();
     geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
     geo.setIndex(idx);
@@ -916,10 +947,15 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     return geo;
   };
 
-  const syncUrbanMeshes = () => {
+  const syncUrbanMeshes = (force = false) => {
     const ep = urbanEpochId();
-    if (ep === lastUrbanEpoch) return;
+    const now = performance.now();
+    const epochChanged = ep !== lastUrbanEpoch;
+    if (!force && !epochChanged && !roadsNeedRedrape && now - lastRoadDrapeAt < 1800) return;
+    if (!getUrbanRoads().length && !epochChanged && !force) return;
     lastUrbanEpoch = ep;
+    lastRoadDrapeAt = now;
+    roadsNeedRedrape = false;
     while (roadGroup.children.length) {
       const c = roadGroup.children[0]!;
       roadGroup.remove(c);
@@ -928,8 +964,10 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     for (const r of getUrbanRoads()) {
       const geo = buildRoadRibbon(r.pts, r.width);
       if (!geo) continue;
-      const mesh = new THREE.Mesh(geo, roadMat);
+      const mat = r.kind === "motorway" || r.kind === "trunk" ? roadMatPaved : roadMat;
+      const mesh = new THREE.Mesh(geo, mat);
       mesh.receiveShadow = true;
+      mesh.renderOrder = 3;
       mesh.frustumCulled = false;
       roadGroup.add(mesh);
     }
@@ -1468,6 +1506,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       terrainOx = ox;
       terrainOz = oz;
       beginPaintGround(ox, oz);
+      if (urbanFresh) roadsNeedRedrape = true;
     } else if (moved && !paintBusy && performance.now() - lastScatterAt > 1800) {
       scatterAround(p.pos.x, p.pos.y);
     }
@@ -1476,7 +1515,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       scatterAround(p.pos.x, p.pos.y);
     }
     tickSat(p.pos.x, p.pos.y);
-    syncUrbanMeshes();
+    syncUrbanMeshes(urbanFresh || roadsNeedRedrape);
     syncTerrainFeatures(p.pos.x, p.pos.y);
     tickCascades(dt);
 
@@ -1852,6 +1891,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     for (const t of [texGrass, texRock, texSand, texSnow, texDirt, texTundra, satTex, cascadeTex]) t.dispose();
     groundMat.dispose();
     roadMat.dispose();
+    roadMatPaved.dispose();
     cascadeMat.dispose();
     caveRockMat.dispose();
     terrainLod.dispose();

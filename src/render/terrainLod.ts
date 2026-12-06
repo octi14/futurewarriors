@@ -29,6 +29,7 @@ type RingRuntime = {
   gUv: THREE.BufferAttribute;
   gCol: THREE.BufferAttribute;
   gElev: THREE.BufferAttribute;
+  gRoad: THREE.BufferAttribute;
   wFlow: THREE.BufferAttribute;
   wWet: THREE.BufferAttribute;
   wDepth: THREE.BufferAttribute;
@@ -168,11 +169,13 @@ export function createTerrainLod(
     const n = gPos.count;
     const gCol = new THREE.BufferAttribute(new Float32Array(n * 3), 3);
     const gElev = new THREE.BufferAttribute(new Float32Array(n), 1);
+    const gRoad = new THREE.BufferAttribute(new Float32Array(n), 1);
     const wFlow = new THREE.BufferAttribute(new Float32Array(n * 2), 2);
     const wWet = new THREE.BufferAttribute(new Float32Array(n), 1);
     const wDepth = new THREE.BufferAttribute(new Float32Array(n), 1);
     geo.setAttribute("color", gCol);
     geo.setAttribute("elev", gElev);
+    geo.setAttribute("road", gRoad);
     waterGeo.setAttribute("flow", wFlow);
     waterGeo.setAttribute("wet", wWet);
     waterGeo.setAttribute("depth", wDepth);
@@ -194,6 +197,7 @@ export function createTerrainLod(
       gUv,
       gCol,
       gElev,
+      gRoad,
       wFlow,
       wWet,
       wDepth,
@@ -212,7 +216,9 @@ export function createTerrainLod(
     const wz = oz + lz;
     const t = sampleTerrain(wx, wz);
     const skirtDrop = ring.isSkirt[vi] ? ring.def.skirt : 0;
-    ring.gPos.setY(vi, t.h - skirtDrop);
+    const u = t.water ? 0 : urbanCoverage(wx, wz);
+    const roadCarve = u > 0.08 ? u * 0.22 : 0;
+    ring.gPos.setY(vi, t.h - skirtDrop - roadCarve);
     ring.wPos.setY(vi, (t.water ? t.surface : t.h - 8) - skirtDrop);
     ring.wFlow.setXY(vi, t.flowX, t.flowZ);
     ring.wWet.setX(vi, t.water ? 1 : 0);
@@ -225,13 +231,10 @@ export function createTerrainLod(
     ring.gUv.setXY(vi, (xf - satBox.tx0) / satBox.tw, 1 - (yf - satBox.ty0) / satBox.th);
 
     if (t.water) tint.copy(sandC).lerp(new THREE.Color(0x1a1610), Math.min(0.92, 0.35 + t.depth * 0.04));
-    else {
-      const u = urbanCoverage(wx, wz);
-      if (u > 0.05) tint.setRGB(0.22 + u * 0.1, 0.22 + u * 0.08, 0.24 + u * 0.06);
-      else tint.setRGB(0.92, 0.92, 0.9);
-    }
+    else tint.setRGB(0.92, 0.92, 0.9);
     ring.gCol.setXYZ(vi, tint.r, tint.g, tint.b);
     ring.gElev.setX(vi, t.elev);
+    ring.gRoad.setX(vi, u);
   };
 
   return {
@@ -266,6 +269,7 @@ export function createTerrainLod(
           ring.gUv.needsUpdate = true;
           ring.gCol.needsUpdate = true;
           ring.gElev.needsUpdate = true;
+          ring.gRoad.needsUpdate = true;
           ring.wFlow.needsUpdate = true;
           ring.wWet.needsUpdate = true;
           ring.wDepth.needsUpdate = true;
