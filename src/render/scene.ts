@@ -4,7 +4,6 @@ import { Sky } from "three/examples/jsm/objects/Sky.js";
 import { ELEMENT_COLORS } from "../shared/elements";
 import {
   ensureOsmUrban,
-  getUrbanBuildings,
   getUrbanRoads,
   urbanCoverage,
   urbanEpochId,
@@ -12,7 +11,18 @@ import {
 import { hubsWithin, loadTransportHubs } from "../shared/transport";
 import type { PeerPos } from "../shared/api";
 import type { CombatAnimKind } from "../shared/types";
-import { ensureOsmWater, gameToLatLon, latLonToGame, sampleTerrain, terrainDirty, waterProximity } from "../shared/worldTerrain";
+import {
+  ensureOsmWater,
+  gameToLatLon,
+  getCascades,
+  getCaves,
+  latLonToGame,
+  prefetchTerrain,
+  sampleTerrain,
+  terrainDirty,
+  waterProximity,
+} from "../shared/worldTerrain";
+import { createTerrainLod } from "./terrainLod";
 import { tickWaterAudio } from "./waterAudio";
 import { moonDir, raDecToHoriz, sunDir } from "../shared/solar";
 import { STAR_CATALOG } from "../shared/starCatalog";
@@ -285,11 +295,11 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     skyU.sunPosition.value.set(s.x, Math.max(-0.35, s.y), s.z);
     skyU.rayleigh.value = 0.25 + day * 1.15;
     skyU.turbidity.value = 1.4 + day * 3.2 + dusk * 4;
-    renderer.toneMappingExposure = 0.38 + day * 0.7;
-    scene.environmentIntensity = 0.12 + day * 0.5;
-    hemi.intensity = 0.12 + day * 0.7;
-    hemi.color.set(day > 0.3 ? 0xcbb892 : 0x6a7a9a);
-    sun.intensity = 0.04 + day * 1.15;
+    renderer.toneMappingExposure = 0.55 + day * 0.55;
+    scene.environmentIntensity = 0.22 + day * 0.45;
+    hemi.intensity = 0.45 + day * 0.5;
+    hemi.color.set(day > 0.3 ? 0xcbb892 : 0x8a9ab8);
+    sun.intensity = 0.12 + day * 1.1;
     sun.color.set(elDeg < 8 ? 0xff8a3a : 0xffe2a8);
     sun.position.set(px + s.x * 400, Math.max(8, s.y * 400), pz + s.z * 400);
     sunTarget.position.set(px, 0, pz);
@@ -342,23 +352,6 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   };
 
   const TILE = 6200;
-  const GROUND_SEGS = 512;
-  const groundGeo = new THREE.PlaneGeometry(TILE, TILE, GROUND_SEGS, GROUND_SEGS);
-  groundGeo.rotateX(-Math.PI / 2);
-  const gPos = groundGeo.attributes.position;
-  const gUv = groundGeo.attributes.uv;
-  const gCol = new Float32Array(gPos.count * 3);
-  const gElev = new Float32Array(gPos.count);
-  const waterGeo = groundGeo.clone();
-  const wPos = waterGeo.attributes.position;
-  const wFlow = new Float32Array(gPos.count * 2);
-  const wWet = new Float32Array(gPos.count);
-  const wDepth = new Float32Array(gPos.count);
-  waterGeo.setAttribute("flow", new THREE.BufferAttribute(wFlow, 2));
-  waterGeo.setAttribute("wet", new THREE.BufferAttribute(wWet, 1));
-  waterGeo.setAttribute("depth", new THREE.BufferAttribute(wDepth, 1));
-  const sandC = new THREE.Color(0xc2a56b);
-  const tint = new THREE.Color();
   const satCnv = document.createElement("canvas");
   satCnv.width = satCnv.height = 1;
   const satTex = new THREE.CanvasTexture(satCnv);
@@ -561,66 +554,9 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       satTexDirty = false;
     }
   };
-  let paintJob: { ox: number; oz: number; i: number; n: number } | null = null;
-  const PAINT_BUDGET = 10_000;
-  const beginPaintGround = (ox: number, oz: number) => {
-    ensureOsmWater(ox, oz, TILE);
-    ensureSat(ox, oz);
-    paintJob = { ox, oz, i: 0, n: 2 ** satBox.z };
-  };
-  const tickPaintGround = () => {
-    if (!paintJob) return;
-    const { ox, oz, n } = paintJob;
-    const toT = (lat: number, lon: number) => {
-      const xf = ((lon + 180) / 360) * n;
-      const r = (lat * Math.PI) / 180;
-      const yf = ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n;
-      return { xf, yf };
-    };
-    const end = Math.min(gPos.count, paintJob.i + PAINT_BUDGET);
-    for (let i = paintJob.i; i < end; i++) {
-      const wx = ox + gPos.getX(i);
-      const wz = oz + gPos.getZ(i);
-      const t = sampleTerrain(wx, wz);
-      gPos.setY(i, t.h);
-      wPos.setY(i, t.water ? t.surface : t.h - 8);
-      wFlow[i * 2] = t.flowX;
-      wFlow[i * 2 + 1] = t.flowZ;
-      wWet[i] = t.water ? 1 : 0;
-      wDepth[i] = t.water ? Math.max(0.4, t.surface - t.h) : 0;
-      const { lat, lon } = gameToLatLon(wx, wz);
-      const tt = toT(lat, lon);
-      gUv.setXY(i, (tt.xf - satBox.tx0) / satBox.tw, 1 - (tt.yf - satBox.ty0) / satBox.th);
-      if (t.water) tint.copy(sandC).lerp(new THREE.Color(0x1a1610), Math.min(0.92, 0.35 + t.depth * 0.04));
-      else {
-        const u = urbanCoverage(wx, wz);
-        if (u > 0.05) tint.setRGB(0.22 + u * 0.1, 0.22 + u * 0.08, 0.24 + u * 0.06);
-        else tint.setRGB(0.92, 0.92, 0.9);
-      }
-      gCol[i * 3] = tint.r;
-      gCol[i * 3 + 1] = tint.g;
-      gCol[i * 3 + 2] = tint.b;
-      gElev[i] = t.elev;
-    }
-    paintJob.i = end;
-    if (end >= gPos.count) {
-      paintJob = null;
-      gPos.needsUpdate = true;
-      wPos.needsUpdate = true;
-      (waterGeo.attributes.flow as THREE.BufferAttribute).needsUpdate = true;
-      (waterGeo.attributes.wet as THREE.BufferAttribute).needsUpdate = true;
-      (waterGeo.attributes.depth as THREE.BufferAttribute).needsUpdate = true;
-      gUv.needsUpdate = true;
-      (groundGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
-      (groundGeo.attributes.elev as THREE.BufferAttribute).needsUpdate = true;
-      groundGeo.computeVertexNormals();
-      waterGeo.computeVertexNormals();
-    }
-  };
-  groundGeo.setAttribute("color", new THREE.BufferAttribute(gCol, 3));
-  groundGeo.setAttribute("elev", new THREE.BufferAttribute(gElev, 1));
-  beginPaintGround(0, 0);
-  while (paintJob) tickPaintGround();
+  let paintBusy = false;
+  let beginPaintGround = (_ox: number, _oz: number) => {};
+  let tickPaintGround = () => {};
 
   const makeMatTex = (
     kind: "grass" | "rock" | "sand" | "snow" | "dirt" | "tundra",
@@ -755,7 +691,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         float elevM = vElevFW;
         float snowLook = smoothstep(0.74, 0.92, lum) * (1.0 - smoothstep(0.04, 0.2, satAmt));
         float snow = clamp(smoothstep(2800.0, 4200.0, elevM) * (0.4 + 0.6 * snowLook) + snowLook * smoothstep(2300.0, 3400.0, elevM) * 0.35, 0.0, 1.0);
-        float rock = smoothstep(0.22, 0.62, slope) * (1.0 - snow);
+        float rock = smoothstep(0.14, 0.48, slope) * (1.0 - snow);
         float sand = smoothstep(0.0, 220.0, elevM) * (1.0 - smoothstep(650.0, 1300.0, elevM)) * (1.0 - rock) * (1.0 - snow);
         sand *= max(smoothstep(0.0, 0.2, sat.r - sat.b + sat.g * 0.15), smoothstep(0.55, 0.85, lum) * (1.0 - smoothstep(0.2, 0.55, sat.g - sat.r)));
         float grass = smoothstep(0.18, 0.7, sat.g) * smoothstep(0.02, 0.28, sat.g - sat.r) * (1.0 - rock) * (1.0 - snow) * (1.0 - sand);
@@ -782,7 +718,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         float slopeFW = 1.0 - clamp(dot(normalize(vWorldNFW), vec3(0.0, 1.0, 0.0)), 0.0, 1.0);
         float elevFW = vElevFW;
         float snowFW = smoothstep(2800.0, 4200.0, elevFW);
-        float rockFW = smoothstep(0.22, 0.62, slopeFW) * (1.0 - snowFW);
+        float rockFW = smoothstep(0.14, 0.48, slopeFW) * (1.0 - snowFW);
         float sandFW = smoothstep(0.0, 220.0, elevFW) * (1.0 - smoothstep(650.0, 1300.0, elevFW)) * (1.0 - rockFW) * (1.0 - snowFW);
         float grassFW = (1.0 - rockFW) * (1.0 - snowFW) * (1.0 - sandFW) * 0.55;
         float tundraFW = smoothstep(1200.0, 1800.0, elevFW) * (1.0 - smoothstep(2400.0, 3100.0, elevFW)) * (1.0 - snowFW);
@@ -796,98 +732,15 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         `#include <normal_fragment_begin>
         {
           float slopeB = 1.0 - clamp(dot(normalize(vWorldNFW), vec3(0.0, 1.0, 0.0)), 0.0, 1.0);
-          float rockB = smoothstep(0.22, 0.62, slopeB);
+          float rockB = smoothstep(0.14, 0.48, slopeB);
           float nL = fwNoise(vWorldPosFW.xz * 0.55);
           float nR = fwNoise(vWorldPosFW.xz * 0.55 + vec2(0.08, 0.0));
           float nU = fwNoise(vWorldPosFW.xz * 0.55 + vec2(0.0, 0.08));
-          float bump = mix(0.1, 0.42, rockB);
+          float bump = mix(0.14, 0.55, rockB);
           vec3 bumpN = normalize(vec3((nL - nR) * bump, 1.0, (nL - nU) * bump));
-          normal = normalize(normal + bumpN * 0.65);
+          normal = normalize(normal + bumpN * 0.85);
         }`,
       );
-  };
-  const ground = new THREE.Mesh(
-    groundGeo,
-    groundMat,
-  );
-  ground.receiveShadow = true;
-  scene.add(ground);
-
-  const MAX_URBAN_BUILD = 72;
-  const MAX_URBAN_ROAD = 96;
-  const buildWallMat = new THREE.MeshStandardMaterial({
-    color: 0xd2c8b8,
-    roughness: 0.86,
-    metalness: 0.03,
-  });
-  const buildRoofMat = new THREE.MeshStandardMaterial({
-    color: 0x3d3a36,
-    roughness: 0.74,
-    metalness: 0.05,
-  });
-  const roadMat = new THREE.MeshStandardMaterial({
-    color: 0x1a1c20,
-    roughness: 0.96,
-    metalness: 0.02,
-  });
-  const buildWallIm = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), buildWallMat, MAX_URBAN_BUILD);
-  const buildRoofIm = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), buildRoofMat, MAX_URBAN_BUILD);
-  const roadIm = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), roadMat, MAX_URBAN_ROAD);
-  const buildColor = new THREE.InstancedBufferAttribute(new Float32Array(MAX_URBAN_BUILD * 3), 3);
-  buildWallIm.instanceColor = buildColor;
-  for (const m of [buildWallIm, buildRoofIm, roadIm]) {
-    m.castShadow = true;
-    m.receiveShadow = true;
-    m.frustumCulled = false;
-    m.count = 0;
-    scene.add(m);
-  }
-  const urbanDummy = new THREE.Object3D();
-  let lastUrbanEpoch = -1;
-  const syncUrbanMeshes = () => {
-    const ep = urbanEpochId();
-    if (ep === lastUrbanEpoch) return;
-    lastUrbanEpoch = ep;
-    const buildings = getUrbanBuildings();
-    const roads = getUrbanRoads();
-    let nb = 0;
-    for (const b of buildings) {
-      if (nb >= MAX_URBAN_BUILD) break;
-      const th = sampleTerrain(b.x, b.z);
-      if (th.water && th.depth > 1.2) continue;
-      const wallH = Math.max(3.2, b.h);
-      urbanDummy.position.set(b.x, th.h + wallH * 0.5, b.z);
-      urbanDummy.rotation.set(0, b.yaw, 0);
-      urbanDummy.scale.set(b.w, wallH, b.d);
-      urbanDummy.updateMatrix();
-      buildWallIm.setMatrixAt(nb, urbanDummy.matrix);
-      const grey = 0.55 + b.tone * 0.4;
-      buildColor.setXYZ(nb, grey, grey * 0.96, grey * 0.9);
-      urbanDummy.position.set(b.x, th.h + wallH + 0.18, b.z);
-      urbanDummy.scale.set(b.w * 1.06, 0.28, b.d * 1.06);
-      urbanDummy.updateMatrix();
-      buildRoofIm.setMatrixAt(nb, urbanDummy.matrix);
-      nb++;
-    }
-    buildWallIm.count = buildRoofIm.count = nb;
-    buildWallIm.instanceMatrix.needsUpdate = true;
-    buildRoofIm.instanceMatrix.needsUpdate = true;
-    buildColor.needsUpdate = true;
-
-    let nr = 0;
-    for (const r of roads) {
-      if (nr >= MAX_URBAN_ROAD) break;
-      const th = sampleTerrain(r.x, r.z);
-      if (th.water && th.depth > 0.8) continue;
-      urbanDummy.position.set(r.x, th.h + 0.06, r.z);
-      urbanDummy.rotation.set(0, r.yaw, 0);
-      urbanDummy.scale.set(r.width, 0.1, Math.max(0.6, r.len));
-      urbanDummy.updateMatrix();
-      roadIm.setMatrixAt(nr, urbanDummy.matrix);
-      nr++;
-    }
-    roadIm.count = nr;
-    roadIm.instanceMatrix.needsUpdate = true;
   };
 
   const waterMat = new THREE.ShaderMaterial({
@@ -1002,9 +855,191 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       }
     `,
   });
-  const waterMesh = new THREE.Mesh(waterGeo, waterMat);
-  waterMesh.renderOrder = 1;
-  scene.add(waterMesh);
+  const terrainLod = createTerrainLod(scene, groundMat, waterMat);
+  beginPaintGround = (ox: number, oz: number) => {
+    ensureOsmWater(ox, oz, TILE);
+    prefetchTerrain(ox, oz, 1200);
+    ensureSat(ox, oz);
+    terrainLod.setSatBox(satBox);
+    terrainLod.setOrigin(ox, oz);
+    terrainLod.beginPaint(ox, oz);
+    paintBusy = true;
+  };
+  tickPaintGround = () => {
+    if (!paintBusy) return;
+    paintBusy = terrainLod.tickPaint(14_000);
+  };
+  beginPaintGround(0, 0);
+  // Solo el anillo cercano en boot; el resto se pinta en sync() para no congelar.
+  for (let i = 0; i < 8 && paintBusy; i++) tickPaintGround();
+
+  const roadMat = new THREE.MeshStandardMaterial({
+    color: 0x1c1e22,
+    roughness: 0.97,
+    metalness: 0.02,
+  });
+  const roadGroup = new THREE.Group();
+  scene.add(roadGroup);
+  let lastUrbanEpoch = -1;
+
+  const buildRoadRibbon = (pts: { x: number; z: number }[], width: number): THREE.BufferGeometry | null => {
+    if (pts.length < 2) return null;
+    const half = width * 0.5;
+    const pos: number[] = [];
+    const idx: number[] = [];
+    let vi = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i]!;
+      const prev = pts[Math.max(0, i - 1)]!;
+      const next = pts[Math.min(pts.length - 1, i + 1)]!;
+      let tx = next.x - prev.x;
+      let tz = next.z - prev.z;
+      const len = Math.hypot(tx, tz) || 1;
+      tx /= len;
+      tz /= len;
+      const nx = -tz;
+      const nz = tx;
+      const th = sampleTerrain(p.x, p.z);
+      const y = th.h + 0.08;
+      pos.push(p.x + nx * half, y, p.z + nz * half);
+      pos.push(p.x - nx * half, y, p.z - nz * half);
+      if (i > 0) {
+        const a = vi - 2;
+        idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+      }
+      vi += 2;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+    geo.setIndex(idx);
+    geo.computeVertexNormals();
+    return geo;
+  };
+
+  const syncUrbanMeshes = () => {
+    const ep = urbanEpochId();
+    if (ep === lastUrbanEpoch) return;
+    lastUrbanEpoch = ep;
+    while (roadGroup.children.length) {
+      const c = roadGroup.children[0]!;
+      roadGroup.remove(c);
+      if (c instanceof THREE.Mesh) c.geometry.dispose();
+    }
+    for (const r of getUrbanRoads()) {
+      const geo = buildRoadRibbon(r.pts, r.width);
+      if (!geo) continue;
+      const mesh = new THREE.Mesh(geo, roadMat);
+      mesh.receiveShadow = true;
+      mesh.frustumCulled = false;
+      roadGroup.add(mesh);
+    }
+  };
+
+  // Cascadas (partículas) + cuevas locales
+  const cascadeGroup = new THREE.Group();
+  scene.add(cascadeGroup);
+  const caveGroup = new THREE.Group();
+  scene.add(caveGroup);
+  let lastFeatureKey = "";
+  const cascadeTex = (() => {
+    const c = document.createElement("canvas");
+    c.width = c.height = 32;
+    const ctx = c.getContext("2d")!;
+    const g = ctx.createRadialGradient(16, 16, 2, 16, 16, 15);
+    g.addColorStop(0, "rgba(220,235,245,0.95)");
+    g.addColorStop(1, "rgba(180,200,220,0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 32, 32);
+    const t = new THREE.CanvasTexture(c);
+    return t;
+  })();
+  const cascadeMat = new THREE.PointsMaterial({
+    map: cascadeTex,
+    transparent: true,
+    depthWrite: false,
+    size: 1.8,
+    sizeAttenuation: true,
+    color: 0xd8e8f4,
+    opacity: 0.75,
+  });
+  const caveRockMat = new THREE.MeshStandardMaterial({
+    color: 0x3a3834,
+    roughness: 0.96,
+    metalness: 0.04,
+    side: THREE.DoubleSide,
+  });
+
+  const syncTerrainFeatures = (px: number, pz: number) => {
+    const key = `${getCascades().length}:${getCaves().length}:${Math.round(px / 80)}:${Math.round(pz / 80)}`;
+    if (key === lastFeatureKey) return;
+    lastFeatureKey = key;
+    while (cascadeGroup.children.length) {
+      const c = cascadeGroup.children.pop()!;
+      cascadeGroup.remove(c);
+      if (c instanceof THREE.Points) c.geometry.dispose();
+    }
+    while (caveGroup.children.length) {
+      const c = caveGroup.children.pop()!;
+      caveGroup.remove(c);
+      if (c instanceof THREE.Mesh) c.geometry.dispose();
+    }
+    for (const spot of getCascades()) {
+      if ((spot.x - px) ** 2 + (spot.z - pz) ** 2 > 220 * 220) continue;
+      const n = Math.min(180, 40 + Math.floor(spot.drop * 8));
+      const arr = new Float32Array(n * 3);
+      for (let i = 0; i < n; i++) {
+        const u = i / n;
+        arr[i * 3] = spot.x + spot.fx * (Math.random() - 0.5) * 2.2 + (Math.random() - 0.5) * 1.4;
+        arr[i * 3 + 1] = spot.h + spot.drop * (1 - u) + Math.random() * 0.4;
+        arr[i * 3 + 2] = spot.z + spot.fz * (Math.random() - 0.5) * 2.2 + (Math.random() - 0.5) * 1.4;
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.BufferAttribute(arr, 3));
+      const pts = new THREE.Points(geo, cascadeMat);
+      pts.userData = { spot, phase: Math.random() * 10 };
+      cascadeGroup.add(pts);
+    }
+    for (const cave of getCaves()) {
+      if ((cave.x - px) ** 2 + (cave.z - pz) ** 2 > 160 * 160) continue;
+      const tube = new THREE.Mesh(
+        new THREE.CylinderGeometry(2.1, 2.4, cave.depth, 8, 1, true),
+        caveRockMat,
+      );
+      tube.rotation.z = Math.PI / 2;
+      tube.rotation.y = cave.yaw;
+      const th = sampleTerrain(cave.x, cave.z);
+      tube.position.set(
+        cave.x + Math.cos(cave.yaw) * (cave.depth * 0.5),
+        th.h - 0.4,
+        cave.z + Math.sin(cave.yaw) * (cave.depth * 0.5),
+      );
+      caveGroup.add(tube);
+      const lip = new THREE.Mesh(new THREE.TorusGeometry(2.3, 0.45, 6, 10), caveRockMat);
+      lip.position.set(cave.x, th.h + 0.6, cave.z);
+      lip.rotation.y = cave.yaw;
+      lip.rotation.x = Math.PI / 2;
+      caveGroup.add(lip);
+    }
+  };
+
+  const tickCascades = (dt: number) => {
+    for (const child of cascadeGroup.children) {
+      if (!(child instanceof THREE.Points)) continue;
+      const attr = child.geometry.getAttribute("position") as THREE.BufferAttribute;
+      const spot = child.userData.spot as { x: number; z: number; h: number; drop: number; fx: number; fz: number };
+      child.userData.phase = (child.userData.phase as number) + dt;
+      for (let i = 0; i < attr.count; i++) {
+        let y = attr.getY(i) - (4 + spot.drop * 0.35) * dt;
+        if (y < spot.h - 0.2) {
+          y = spot.h + spot.drop + Math.random() * 0.5;
+          attr.setX(i, spot.x + (Math.random() - 0.5) * 2.5);
+          attr.setZ(i, spot.z + (Math.random() - 0.5) * 2.5);
+        }
+        attr.setY(i, y);
+      }
+      attr.needsUpdate = true;
+    }
+  };
 
   let terrainOx = 0;
   let terrainOz = 0;
@@ -1429,21 +1464,21 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     const moved = (p.pos.x - scatterX) ** 2 + (p.pos.y - scatterZ) ** 2 > 1600;
     ensureOsmUrban(p.pos.x, p.pos.y);
     const urbanFresh = urbanEpochId() !== lastUrbanEpoch;
-    if (ox !== terrainOx || oz !== terrainOz || terrainDirty() || (urbanFresh && !paintJob)) {
+    if (ox !== terrainOx || oz !== terrainOz || terrainDirty() || (urbanFresh && !paintBusy)) {
       terrainOx = ox;
       terrainOz = oz;
-      ground.position.set(ox, 0, oz);
-      waterMesh.position.set(ox, 0, oz);
       beginPaintGround(ox, oz);
-    } else if (moved && !paintJob && performance.now() - lastScatterAt > 1800) {
+    } else if (moved && !paintBusy && performance.now() - lastScatterAt > 1800) {
       scatterAround(p.pos.x, p.pos.y);
     }
     tickPaintGround();
-    if (!paintJob && (moved || performance.now() - lastScatterAt > 2200)) {
+    if (!paintBusy && (moved || performance.now() - lastScatterAt > 2200)) {
       scatterAround(p.pos.x, p.pos.y);
     }
     tickSat(p.pos.x, p.pos.y);
     syncUrbanMeshes();
+    syncTerrainFeatures(p.pos.x, p.pos.y);
+    tickCascades(dt);
 
     syncEquippedVisuals(world);
 
@@ -1814,11 +1849,12 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   }
 
   function dispose(): void {
-    for (const t of [texGrass, texRock, texSand, texSnow, texDirt, texTundra, satTex]) t.dispose();
+    for (const t of [texGrass, texRock, texSand, texSnow, texDirt, texTundra, satTex, cascadeTex]) t.dispose();
     groundMat.dispose();
-    buildWallMat.dispose();
-    buildRoofMat.dispose();
     roadMat.dispose();
+    cascadeMat.dispose();
+    caveRockMat.dispose();
+    terrainLod.dispose();
     renderer.dispose();
     renderer.domElement.remove();
   }

@@ -8,16 +8,12 @@ const OVERPASS_MIRRORS = [
   "https://overpass-api.de/api/interpreter",
 ];
 
-/** Radio de fetch en unidades de juego (~1.8 km reales a escala 1:20). */
-const FETCH_R = 90;
-const MOVE_RELOAD = 36;
-const CACHE_MAX = 4;
-const MAX_BUILDINGS = 72;
-const MAX_ROADS = 96;
-const MAX_FOOTPRINTS = 48;
+/** Radio de fetch en unidades de juego (~3.6 km reales a escala 1:20). */
+const FETCH_R = 180;
+const MOVE_RELOAD = 48;
+const CACHE_MAX = 6;
+const MAX_ROADS = 220;
 const COLLIDE_R = 0.45;
-/** Amplifica huellas OSM (geo 1:20) para que se vean a escala del personaje. */
-const FOOT_VIS = 10;
 
 export type UrbanBuilding = {
   x: number;
@@ -34,24 +30,15 @@ export type UrbanBuilding = {
 };
 
 export type UrbanRoad = {
-  x: number;
-  z: number;
-  len: number;
-  width: number;
-  yaw: number;
-};
-
-type Footprint = {
+  /** Polilínea drapada (centrolínea). */
   pts: { x: number; z: number }[];
-  minX: number;
-  maxX: number;
-  minZ: number;
-  maxZ: number;
+  width: number;
+  kind: "motorway" | "trunk" | "primary";
 };
 
 type Chunk = {
   key: string;
-  footprints: Footprint[];
+  footprints: { pts: { x: number; z: number }[]; minX: number; maxX: number; minZ: number; maxZ: number }[];
   buildings: UrbanBuilding[];
   roads: UrbanRoad[];
 };
@@ -62,145 +49,6 @@ let busy = false;
 let pendingKey = "";
 let failUntil = 0;
 let urbanEpoch = 0;
-
-function pointInPoly(x: number, z: number, pts: { x: number; z: number }[]): boolean {
-  let inside = false;
-  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
-    const xi = pts[i]!.x;
-    const zi = pts[i]!.z;
-    const xj = pts[j]!.x;
-    const zj = pts[j]!.z;
-    const hit = zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi + 1e-12) + xi;
-    if (hit) inside = !inside;
-  }
-  return inside;
-}
-
-function footprintOf(g: { lat: number; lon: number }[]): Footprint | null {
-  if (g.length < 3) return null;
-  const pts = g.map((p) => latLonToGame(p.lat, p.lon));
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minZ = Infinity;
-  let maxZ = -Infinity;
-  for (const p of pts) {
-    minX = Math.min(minX, p.x);
-    maxX = Math.max(maxX, p.x);
-    minZ = Math.min(minZ, p.z);
-    maxZ = Math.max(maxZ, p.z);
-  }
-  if (maxX - minX < 0.02 || maxZ - minZ < 0.02) return null;
-  return { pts, minX, maxX, minZ, maxZ };
-}
-
-function buildingFromWay(
-  g: { lat: number; lon: number }[],
-  tags: Record<string, string>,
-): UrbanBuilding | null {
-  const fp = footprintOf(g);
-  if (!fp) return null;
-  const rawW = fp.maxX - fp.minX;
-  const rawD = fp.maxZ - fp.minZ;
-  const w = Math.max(2.4, Math.min(32, rawW * FOOT_VIS));
-  const d = Math.max(2.4, Math.min(32, rawD * FOOT_VIS));
-  const levels = Math.max(1, Math.min(40, Number(tags["building:levels"]) || 0));
-  const h =
-    levels > 0
-      ? Math.min(48, 3.2 + levels * 3.0)
-      : Math.min(22, 4.5 + Math.min(w, d) * 0.35 + (Math.abs(fp.minX * 9.1) % 5));
-  const x = (fp.minX + fp.maxX) * 0.5;
-  const z = (fp.minZ + fp.maxZ) * 0.5;
-  const yaw = Math.atan2(fp.pts[1]!.z - fp.pts[0]!.z, fp.pts[1]!.x - fp.pts[0]!.x);
-  const hw = w * 0.5;
-  const hd = d * 0.5;
-  const c = Math.cos(yaw);
-  const s = Math.sin(yaw);
-  const corners = [
-    { x: x + c * hw - s * hd, z: z + s * hw + c * hd },
-    { x: x - c * hw - s * hd, z: z - s * hw + c * hd },
-    { x: x - c * hw + s * hd, z: z - s * hw - c * hd },
-    { x: x + c * hw + s * hd, z: z + s * hw - c * hd },
-  ];
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minZ = Infinity;
-  let maxZ = -Infinity;
-  for (const p of corners) {
-    minX = Math.min(minX, p.x);
-    maxX = Math.max(maxX, p.x);
-    minZ = Math.min(minZ, p.z);
-    maxZ = Math.max(maxZ, p.z);
-  }
-  const tone = Math.abs(Math.sin(x * 0.37 + z * 0.21)) * 0.55 + 0.2;
-  return { x, z, w, d, h, yaw, minX, maxX, minZ, maxZ, tone };
-}
-
-function roadFromWay(g: { lat: number; lon: number }[], tags: Record<string, string>): UrbanRoad[] {
-  const out: UrbanRoad[] = [];
-  const base =
-    tags.highway === "trunk" || tags.highway === "primary"
-      ? 0.14
-      : tags.highway === "secondary"
-        ? 0.11
-        : 0.08;
-  const width = Math.max(2.0, Math.min(7, base * FOOT_VIS * 12));
-  for (let i = 1; i < g.length; i++) {
-    const a = latLonToGame(g[i - 1]!.lat, g[i - 1]!.lon);
-    const b = latLonToGame(g[i]!.lat, g[i]!.lon);
-    const dx = b.x - a.x;
-    const dz = b.z - a.z;
-    const len = Math.hypot(dx, dz);
-    if (len < 0.2) continue;
-    out.push({
-      x: (a.x + b.x) * 0.5,
-      z: (a.z + b.z) * 0.5,
-      len: Math.max(len, 0.5),
-      width,
-      yaw: Math.atan2(dx, dz),
-    });
-  }
-  return out;
-}
-
-function parseElements(
-  elements: {
-    type: string;
-    tags?: Record<string, string>;
-    geometry?: { lat: number; lon: number }[];
-  }[],
-): Omit<Chunk, "key"> {
-  const footprints: Footprint[] = [];
-  const buildings: UrbanBuilding[] = [];
-  const roads: UrbanRoad[] = [];
-  for (const el of elements) {
-    const g = el.geometry;
-    const tags = el.tags ?? {};
-    if (!g || g.length < 2) continue;
-    if (tags.landuse && /residential|commercial|industrial|retail|construction/.test(tags.landuse)) {
-      const fp = footprintOf(g);
-      if (fp) footprints.push(fp);
-    }
-    if (tags.building != null && tags.building !== "no") {
-      const b = buildingFromWay(g, tags);
-      if (b) buildings.push(b);
-    }
-    if (
-      tags.highway &&
-      /primary|secondary|tertiary|residential|unclassified|service|trunk|living_street|motorway/.test(tags.highway)
-    ) {
-      roads.push(...roadFromWay(g, tags));
-    }
-  }
-  buildings.sort((a, b) => b.w * b.d * b.h - a.w * a.d * a.h);
-  footprints.sort(
-    (a, b) => (b.maxX - b.minX) * (b.maxZ - b.minZ) - (a.maxX - a.minX) * (a.maxZ - a.minZ),
-  );
-  return {
-    footprints: footprints.slice(0, MAX_FOOTPRINTS),
-    buildings: buildings.slice(0, MAX_BUILDINGS),
-    roads: roads.slice(0, MAX_ROADS),
-  };
-}
 
 function chunkKey(cx: number, cz: number): string {
   return `${cx}:${cz}`;
@@ -215,86 +63,85 @@ function hash01(a: number, b: number): number {
   return s - Math.floor(s);
 }
 
-/** Ciudad procedural anclada a hubs cercanos (fallback si Overpass cae). */
-function proceduralChunk(key: string, px: number, pz: number): Chunk {
-  const buildings: UrbanBuilding[] = [];
-  const roads: UrbanRoad[] = [];
-  const footprints: Footprint[] = [];
-  const hubs = hubsWithin(px, pz, FETCH_R * 1.35);
-  for (const n of hubs) {
-    const R = n.hub.kind === "airport" ? 55 : 40;
-    footprints.push({
-      pts: [
-        { x: n.x - R, z: n.z - R },
-        { x: n.x + R, z: n.z - R },
-        { x: n.x + R, z: n.z + R },
-        { x: n.x - R, z: n.z + R },
-      ],
-      minX: n.x - R,
-      maxX: n.x + R,
-      minZ: n.z - R,
-      maxZ: n.z + R,
-    });
-    const cell = 7.5;
-    const rad = Math.floor(R / cell);
-    for (let iz = -rad; iz <= rad; iz++) {
-      for (let ix = -rad; ix <= rad; ix++) {
-        if (buildings.length >= MAX_BUILDINGS) break;
-        const h01 = hash01(n.x * 0.1 + ix, n.z * 0.1 + iz);
-        if (h01 < 0.42) continue;
-        const x = n.x + ix * cell + (h01 - 0.5) * 2.2;
-        const z = n.z + iz * cell + (hash01(iz, ix) - 0.5) * 2.2;
-        if ((x - n.x) ** 2 + (z - n.z) ** 2 > R * R) continue;
-        if ((x - px) ** 2 + (z - pz) ** 2 > FETCH_R * FETCH_R) continue;
-        const w = 3.2 + h01 * 6.5;
-        const d = 3.0 + hash01(ix, iz * 3) * 6.0;
-        const height = 4.5 + Math.floor(h01 * 12) * 2.4;
-        const yaw = Math.floor(h01 * 4) * (Math.PI / 2);
-        const hw = w * 0.5;
-        const hd = d * 0.5;
-        buildings.push({
-          x,
-          z,
-          w,
-          d,
-          h: height,
-          yaw,
-          minX: x - hw - 0.2,
-          maxX: x + hw + 0.2,
-          minZ: z - hd - 0.2,
-          maxZ: z + hd + 0.2,
-          tone: h01,
-        });
-      }
-    }
-    for (let a = 0; a < 6 && roads.length < MAX_ROADS; a++) {
-      const ang = (a / 6) * Math.PI * 2;
-      const len = R * 1.5;
-      roads.push({
-        x: n.x + Math.cos(ang) * len * 0.25,
-        z: n.z + Math.sin(ang) * len * 0.25,
-        len,
-        width: 3.2,
-        yaw: ang,
-      });
-    }
-    for (let r = 1; r <= 3 && roads.length < MAX_ROADS; r++) {
-      const rad = (R * r) / 3;
-      roads.push({
-        x: n.x,
-        z: n.z,
-        len: rad * Math.PI * 0.55,
-        width: 2.6,
-        yaw: r * 0.4,
-      });
-    }
+function roadKind(hw: string): UrbanRoad["kind"] | null {
+  if (hw === "motorway" || hw === "motorway_link") return "motorway";
+  if (hw === "trunk" || hw === "trunk_link") return "trunk";
+  if (hw === "primary" || hw === "primary_link") return "primary";
+  return null;
+}
+
+function widthFor(kind: UrbanRoad["kind"]): number {
+  if (kind === "motorway") return 9.5;
+  if (kind === "trunk") return 7.2;
+  return 5.6;
+}
+
+function roadFromWay(g: { lat: number; lon: number }[], kind: UrbanRoad["kind"]): UrbanRoad | null {
+  if (g.length < 2) return null;
+  const pts: { x: number; z: number }[] = [];
+  for (const p of g) {
+    const q = latLonToGame(p.lat, p.lon);
+    const last = pts[pts.length - 1];
+    if (last && Math.hypot(q.x - last.x, q.z - last.z) < 0.35) continue;
+    pts.push(q);
   }
+  if (pts.length < 2) return null;
+  return { pts, width: widthFor(kind), kind };
+}
+
+function parseElements(
+  elements: {
+    type: string;
+    tags?: Record<string, string>;
+    geometry?: { lat: number; lon: number }[];
+  }[],
+): Omit<Chunk, "key"> {
+  const roads: UrbanRoad[] = [];
+  for (const el of elements) {
+    const g = el.geometry;
+    const tags = el.tags ?? {};
+    if (!g || g.length < 2) continue;
+    const kind = tags.highway ? roadKind(tags.highway) : null;
+    if (!kind) continue;
+    const road = roadFromWay(g, kind);
+    if (road) roads.push(road);
+  }
+  roads.sort((a, b) => b.width * b.pts.length - a.width * a.pts.length);
   return {
-    key,
-    footprints: footprints.slice(0, MAX_FOOTPRINTS),
-    buildings: buildings.slice(0, MAX_BUILDINGS),
+    footprints: [],
+    buildings: [],
     roads: roads.slice(0, MAX_ROADS),
   };
+}
+
+/** Fallback: ejes rectos hacia hubs (sin edificios). */
+function proceduralChunk(key: string, px: number, pz: number): Chunk {
+  const roads: UrbanRoad[] = [];
+  const hubs = hubsWithin(px, pz, FETCH_R * 1.6);
+  for (const n of hubs) {
+    const R = n.hub.kind === "airport" ? 70 : 48;
+    for (let a = 0; a < 4 && roads.length < MAX_ROADS; a++) {
+      const ang = (a / 4) * Math.PI * 2 + hash01(n.x, n.z) * 0.4;
+      const len = R * 1.8;
+      const pts: { x: number; z: number }[] = [];
+      for (let s = 0; s <= 8; s++) {
+        const t = s / 8;
+        pts.push({
+          x: n.x + Math.cos(ang) * len * (t - 0.5),
+          z: n.z + Math.sin(ang) * len * (t - 0.5),
+        });
+      }
+      roads.push({ pts, width: 7, kind: a === 0 ? "motorway" : "trunk" });
+    }
+    // Anillo orbital suave
+    const ring: { x: number; z: number }[] = [];
+    for (let i = 0; i <= 24; i++) {
+      const ang = (i / 24) * Math.PI * 2;
+      ring.push({ x: n.x + Math.cos(ang) * R * 0.85, z: n.z + Math.sin(ang) * R * 0.85 });
+    }
+    roads.push({ pts: ring, width: 5.5, kind: "primary" });
+  }
+  return { key, footprints: [], buildings: [], roads: roads.slice(0, MAX_ROADS) };
 }
 
 function commitChunk(chunk: Chunk): void {
@@ -308,7 +155,9 @@ function commitChunk(chunk: Chunk): void {
   urbanEpoch++;
 }
 
-async function fetchOverpassJson(q: string): Promise<{ elements?: { type: string; tags?: Record<string, string>; geometry?: { lat: number; lon: number }[] }[] }> {
+async function fetchOverpassJson(q: string): Promise<{
+  elements?: { type: string; tags?: Record<string, string>; geometry?: { lat: number; lon: number }[] }[];
+}> {
   let lastErr = "overpass";
   for (const url of OVERPASS_MIRRORS) {
     try {
@@ -332,7 +181,9 @@ async function fetchOverpassJson(q: string): Promise<{ elements?: { type: string
         lastErr = "html";
         continue;
       }
-      return JSON.parse(text) as { elements?: { type: string; tags?: Record<string, string>; geometry?: { lat: number; lon: number }[] }[] };
+      return JSON.parse(text) as {
+        elements?: { type: string; tags?: Record<string, string>; geometry?: { lat: number; lon: number }[] }[];
+      };
     } catch (e) {
       lastErr = e instanceof Error ? e.message : String(e);
     }
@@ -367,11 +218,11 @@ export function ensureOsmUrban(px: number, pz: number): void {
   const w = Math.min(...pts.map((p) => p.lon));
   const e = Math.max(...pts.map((p) => p.lon));
   const bb = `${s},${w},${n},${e}`;
-  const q = `[out:json][timeout:20][maxsize:8000000];(way["landuse"~"residential|commercial|industrial|retail|construction"](${bb});way["highway"~"primary|secondary|tertiary|residential|unclassified|service|trunk|living_street|motorway"](${bb});way["building"](${bb}););out geom qt;`;
+  const q = `[out:json][timeout:25][maxsize:8000000];(way["highway"~"^(motorway|motorway_link|trunk|trunk_link|primary|primary_link)$"](${bb}););out geom qt;`;
   void fetchOverpassJson(q)
     .then((json) => {
       const parsed = parseElements(json.elements ?? []);
-      if (parsed.buildings.length === 0 && parsed.roads.length === 0) {
+      if (parsed.roads.length === 0) {
         commitChunk(proceduralChunk(key, px, pz));
         return;
       }
@@ -389,60 +240,30 @@ export function ensureOsmUrban(px: number, pz: number): void {
 
 export function urbanCoverage(x: number, z: number): number {
   if (!active) return 0;
-  for (const fp of active.footprints) {
-    if (x < fp.minX || x > fp.maxX || z < fp.minZ || z > fp.maxZ) continue;
-    if (pointInPoly(x, z, fp.pts)) return 1;
-  }
-  for (const b of active.buildings) {
-    if (x < b.minX || x > b.maxX || z < b.minZ || z > b.maxZ) continue;
-    return 0.75;
-  }
   for (const r of active.roads) {
-    const dx = x - r.x;
-    const dz = z - r.z;
-    if (dx * dx + dz * dz > (r.len * 0.55 + 2) ** 2) continue;
-    const localX = dx * Math.cos(-r.yaw) - dz * Math.sin(-r.yaw);
-    const localZ = dx * Math.sin(-r.yaw) + dz * Math.cos(-r.yaw);
-    if (Math.abs(localX) < r.len * 0.5 && Math.abs(localZ) < r.width * 0.85) return 0.9;
+    for (let i = 1; i < r.pts.length; i++) {
+      const a = r.pts[i - 1]!;
+      const b = r.pts[i]!;
+      const abx = b.x - a.x;
+      const abz = b.z - a.z;
+      const len2 = abx * abx + abz * abz || 1;
+      const t = Math.max(0, Math.min(1, ((x - a.x) * abx + (z - a.z) * abz) / len2));
+      const px = a.x + abx * t;
+      const pz = a.z + abz * t;
+      if (Math.hypot(x - px, z - pz) < r.width * 0.55) return 0.95;
+    }
   }
   return 0;
 }
 
 export function getUrbanBuildings(): UrbanBuilding[] {
-  return active?.buildings ?? [];
+  return [];
 }
 
 export function getUrbanRoads(): UrbanRoad[] {
   return active?.roads ?? [];
 }
 
-export function resolveUrbanCollision(pos: Vec2, radius = COLLIDE_R): void {
-  if (!active) return;
-  for (const b of active.buildings) {
-    if (
-      pos.x < b.minX - radius ||
-      pos.x > b.maxX + radius ||
-      pos.y < b.minZ - radius ||
-      pos.y > b.maxZ + radius
-    ) {
-      continue;
-    }
-    const dx = pos.x - b.x;
-    const dz = pos.y - b.z;
-    const c = Math.cos(-b.yaw);
-    const s = Math.sin(-b.yaw);
-    let lx = dx * c - dz * s;
-    let lz = dx * s + dz * c;
-    const hw = b.w * 0.5 + radius;
-    const hd = b.d * 0.5 + radius;
-    if (Math.abs(lx) > hw || Math.abs(lz) > hd) continue;
-    const ox = hw - Math.abs(lx);
-    const oz = hd - Math.abs(lz);
-    if (ox < oz) lx = Math.sign(lx || 1) * hw;
-    else lz = Math.sign(lz || 1) * hd;
-    const wx = lx * Math.cos(b.yaw) - lz * Math.sin(b.yaw);
-    const wz = lx * Math.sin(b.yaw) + lz * Math.cos(b.yaw);
-    pos.x = b.x + wx;
-    pos.y = b.z + wz;
-  }
+export function resolveUrbanCollision(_pos: Vec2, _radius = COLLIDE_R): void {
+  // Edificios desactivados: sin colisión urbana.
 }

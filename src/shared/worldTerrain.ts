@@ -1,9 +1,9 @@
 /** Escala horizontal 1:4 respecto de la Tierra (PLAN) - 1:10 para el terreno real. */
-export const WORLD_SCALE = 1 / 20;
-/** Relieve visual (metros reales → altura de juego). */
+export const WORLD_SCALE = 1 / 15;
+/** Relieve visual (metros reales → altura de juego). Ligera exageración para legibilidad. */
 const VERT = WORLD_SCALE * 1;
 const M_PER_DEG = 111_320;
-const TILE_Z = 12; // 12 es el nivel de zoom más alto para el terreno real
+const TILE_Z = 13; // Terrarium ~19 m/px; cerca alcanza para cañones/acantilados
 const MAPBOX_TOKEN = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env?.VITE_MAPBOX_TOKEN ?? "";
 const TERRAIN_PROVIDER = MAPBOX_TOKEN ? "mapbox-terrain-rgb" : "terrarium";
 const TILE_URL = (z: number, x: number, y: number) =>
@@ -292,10 +292,82 @@ function rebuildHash(): void {
 
 function widthOf(tags: Record<string, string>): number {
   const ww = tags.waterway ?? "";
-  if (ww === "river" || ww === "riverbank") return 22;
-  if (ww === "canal") return 12;
-  if (ww === "stream" || ww === "ditch" || ww === "drain") return 9;
-  return 16;
+  if (ww === "river" || ww === "riverbank") return 28;
+  if (ww === "canal") return 14;
+  if (ww === "stream" || ww === "ditch" || ww === "drain") return 10;
+  return 18;
+}
+
+export type CascadeSpot = { x: number; z: number; h: number; drop: number; fx: number; fz: number };
+export type CaveSpot = { x: number; z: number; yaw: number; elev: number; depth: number };
+
+const cascades: CascadeSpot[] = [];
+const caves: CaveSpot[] = [];
+
+/** Cascadas detectadas en el último fetch de waterways. */
+export function getCascades(): CascadeSpot[] {
+  return cascades;
+}
+
+/** Cuevas locales (entradas en acantilados). */
+export function getCaves(): CaveSpot[] {
+  return caves;
+}
+
+function rebuildTerrainFeatures(): void {
+  cascades.length = 0;
+  caves.length = 0;
+  for (const s of segs) {
+    const steps = Math.max(2, Math.ceil(Math.hypot(s.bx - s.ax, s.bz - s.az) / 14));
+    for (let i = 0; i < steps; i++) {
+      const t0 = i / steps;
+      const t1 = (i + 1) / steps;
+      const x0 = s.ax + (s.bx - s.ax) * t0;
+      const z0 = s.az + (s.bz - s.az) * t0;
+      const x1 = s.ax + (s.bx - s.ax) * t1;
+      const z1 = s.az + (s.bz - s.az) * t1;
+      const e0 = elevAt(x0, z0);
+      const e1 = elevAt(x1, z1);
+      if (e0 == null || e1 == null) continue;
+      const drop = e0 - e1;
+      if (drop > 18) {
+        cascades.push({
+          x: (x0 + x1) * 0.5,
+          z: (z0 + z1) * 0.5,
+          h: Math.min(e0, e1) * VERT,
+          drop: drop * VERT,
+          fx: s.fx,
+          fz: s.fz,
+        });
+      }
+    }
+  }
+  // Cuevas: muestreo de pendientes fuertes cerca del agua/cauce
+  const cand: CaveSpot[] = [];
+  for (const s of segs) {
+    for (let k = 0; k < 3; k++) {
+      const t = (k + 0.5) / 3;
+      const x = s.ax + (s.bx - s.ax) * t;
+      const z = s.az + (s.bz - s.az) * t;
+      const side = k % 2 === 0 ? 1 : -1;
+      const px = x + (-s.fz) * (s.hw * 2.8) * side;
+      const pz = z + s.fx * (s.hw * 2.8) * side;
+      const eC = elevAt(px, pz);
+      const eD = elevAt(px + (-s.fz) * 8 * side, pz + s.fx * 8 * side);
+      if (eC == null || eD == null) continue;
+      if (eC - eD > 35 && eC > 80) {
+        cand.push({
+          x: px,
+          z: pz,
+          yaw: Math.atan2(-s.fz * side, s.fx * side),
+          elev: eC,
+          depth: 12 + Math.min(28, (eC - eD) * 0.15),
+        });
+      }
+    }
+  }
+  cand.sort((a, b) => b.elev - a.elev);
+  caves.push(...cand.slice(0, 8));
 }
 
 function nearestSeg(x: number, z: number): { s: Seg; d: number } | null {
@@ -336,11 +408,11 @@ function queryWater(x: number, z: number): {
   const { s, d } = n;
   if (d <= s.hw) {
     const depth = Math.max(0.15, 1 - d / s.hw);
-    return { water: true, bank: false, carve: 1.15 + depth * 2.1, depth, flowX: s.fx, flowZ: s.fz };
+    return { water: true, bank: false, carve: 1.8 + depth * 3.4, depth, flowX: s.fx, flowZ: s.fz };
   }
-  if (d <= s.hw * 2.4) {
-    const u = 1 - (d - s.hw) / (s.hw * 1.4);
-    return { water: false, bank: true, carve: 0.28 * u, depth: 0, flowX: s.fx, flowZ: s.fz };
+  if (d <= s.hw * 2.8) {
+    const u = 1 - (d - s.hw) / (s.hw * 1.8);
+    return { water: false, bank: true, carve: 0.55 * u, depth: 0, flowX: s.fx, flowZ: s.fz };
   }
   return { water: false, bank: false, carve: 0, depth: 0, flowX: s.fx, flowZ: s.fz };
 }
@@ -376,6 +448,18 @@ let waterReady = false;
 let waterFailUntil = 0;
 const WATER_M = 16_000;
 
+/** Prefetch DEM alrededor del origen de paint (mejor relieve sin esperar al sample). */
+export function prefetchTerrain(ox: number, oz: number, radius = 900): void {
+  const step = 180;
+  for (let z = -radius; z <= radius; z += step) {
+    for (let x = -radius; x <= radius; x += step) {
+      const { lat, lon } = gameToLatLon(ox + x, oz + z);
+      sampleTile(TILE_Z, lon, lat);
+      if ((Math.abs(x) + Math.abs(z)) % (step * 2) === 0) sampleTile(TILE_Z - 1, lon, lat);
+    }
+  }
+}
+
 export function ensureOsmWater(ox: number, oz: number, _tile: number): void {
   if (waterBusy || Date.now() < waterFailUntil) return;
   const half = WATER_M * WORLD_SCALE;
@@ -398,15 +482,42 @@ export function ensureOsmWater(ox: number, oz: number, _tile: number): void {
   const e = Math.max(...pts.map((p) => p.lon));
   const bb = `${s},${w},${n},${e}`;
   const q = `[out:json][timeout:25][maxsize:12000000];(way["natural"="water"](${bb});way["natural"="bay"](${bb});way["natural"="wetland"](${bb});way["landuse"="reservoir"](${bb});way["landuse"="basin"](${bb});way["waterway"~"^(river|riverbank|canal|stream)$"](${bb});relation["natural"="water"](${bb});relation["waterway"="riverbank"](${bb}););out geom qt;`;
-  void fetch("/api/overpass", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ data: q }),
-  })
-    .then((r) => {
-      if (!r.ok) throw new Error(String(r.status));
-      return r.json();
-    })
+  const mirrors = [
+    "/api/overpass",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
+  ];
+  const fetchWater = async () => {
+    let last = "overpass";
+    for (const url of mirrors) {
+      try {
+        const proxy = url.startsWith("/");
+        const r = await fetch(url, {
+          method: "POST",
+          headers: proxy
+            ? { "Content-Type": "application/json" }
+            : { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+          body: proxy ? JSON.stringify({ data: q }) : `data=${encodeURIComponent(q)}`,
+        });
+        if (!r.ok) {
+          last = String(r.status);
+          continue;
+        }
+        const text = await r.text();
+        if (!text || text.startsWith("<")) {
+          last = "html";
+          continue;
+        }
+        return JSON.parse(text) as {
+          elements?: { type: string; tags?: Record<string, string>; geometry?: { lat: number; lon: number }[] }[];
+        };
+      } catch (e) {
+        last = e instanceof Error ? e.message : String(e);
+      }
+    }
+    throw new Error(last);
+  };
+  void fetchWater()
     .then((json: { elements?: { type: string; tags?: Record<string, string>; geometry?: { lat: number; lon: number }[] }[] }) => {
       const nextSegs: Seg[] = [];
       const nextRings: Ring[] = [];
@@ -441,6 +552,7 @@ export function ensureOsmWater(ox: number, oz: number, _tile: number): void {
       segs.push(...nextSegs);
       rings.push(...nextRings);
       rebuildHash();
+      rebuildTerrainFeatures();
       waterKey = key;
       waterCx = cx;
       waterCz = cz;
@@ -494,15 +606,26 @@ export function sampleTerrain(x: number, z: number): {
     flowX /= fl;
     flowZ /= fl;
   }
-  const ocean = elev <= 0 || (elev < 12 && satW >= 0.52 && !wq.water);
+  // Terrarium suele clavar el mar en ~0; satélite + umbral bajo → océano.
+  // El lecho (y elev reportada) debe ser siempre < 0 m.
+  const ocean = elev < 0 || elev <= 0.75 || (elev < 14 && satW >= 0.42 && !wq.water);
   if (ocean) {
-    const bedM = elev < 0 ? elev : -(2 + satW * 18);
+    let bedM: number;
+    if (elev < 0) {
+      bedM = elev; // batimetría real del DEM
+    } else {
+      // DEM sin profundidad: sintetizar lecho según confianza de agua sat + cercanía a 0
+      const bySat = 10 + satW * 110;
+      const byFlat = elev <= 0.75 ? 22 : Math.max(6, 28 - elev * 1.4);
+      bedM = -(bySat * 0.7 + byFlat * 0.3);
+    }
+    bedM = Math.min(bedM, -2); // nunca al nivel del mar ni por encima
     const h = bedM * VERT;
-    const surface = 0.04;
+    const surface = 0.04; // espejo ≈ 0 m
     return {
       h,
       water: true,
-      elev,
+      elev: bedM,
       flowX: flowX || 0.18,
       flowZ: flowZ || 0.31,
       depth: surface - h,
@@ -514,7 +637,20 @@ export function sampleTerrain(x: number, z: number): {
   const depth01 = wq.water ? wq.depth : satLake ? Math.max(0.35, Math.min(1, 1 - elev / 90)) : 0;
   const carve = wq.water || wq.bank ? wq.carve : satLake ? 1.6 + depth01 * 2.2 : 0;
   const surface = elev * VERT;
-  const h = water || wq.bank ? surface - carve : surface;
+  let h = water || wq.bank ? surface - carve : surface;
+  // Cuevas locales: piso hundido dentro del tubo de entrada
+  for (const c of caves) {
+    const dx = x - c.x;
+    const dz = z - c.z;
+    const along = dx * Math.cos(c.yaw) + dz * Math.sin(c.yaw);
+    const side = -dx * Math.sin(c.yaw) + dz * Math.cos(c.yaw);
+    if (along > -1.2 && along < c.depth && Math.abs(side) < 2.4) {
+      const mouth = 1 - Math.min(1, Math.max(0, along) / 3.5);
+      const caveFloor = surface - 2.2 - along * 0.35 - mouth * 1.1;
+      h = Math.min(h, caveFloor);
+      break;
+    }
+  }
   const waterY = water ? surface - 0.08 : surface;
   const depth = water ? Math.max(0.35, surface - h) : 0;
   return { h, water, elev, flowX, flowZ, depth, surface: waterY };

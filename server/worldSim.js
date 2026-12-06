@@ -1,4 +1,4 @@
-const WORLD_SCALE = 1 / 20;
+const WORLD_SCALE = 1 / 15;
 const M_PER_DEG = 111_320;
 const BUG_COUNT = 5;
 const AI_SPAWN_MIN = 1;
