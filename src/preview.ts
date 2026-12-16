@@ -2,13 +2,17 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import {
   attachEquippedVisuals,
+  dumpShieldGrip,
   dumpWeaponGrips,
   emptyEquipMeshes,
+  getShieldGrip,
   getWeaponGrip,
   mountEquipMeshes,
+  setShieldGrip,
   setWeaponGrip,
   weaponGripId,
   type EquipMeshes,
+  type ShieldGripTune,
   type WeaponGripTune,
 } from "./render/equipAttach";
 import { mountAnimEditor } from "./animEditor";
@@ -40,6 +44,7 @@ import type {
   CombatAnimKind,
   Equipment,
   ItemInstance,
+  ShieldParams,
   SwordParams,
   ThrowParams,
 } from "./shared/types";
@@ -205,6 +210,7 @@ function rebuild(): void {
     .map((i) => (i as ItemInstance).name);
   status.textContent = parts.length ? parts.join(" · ") : "Sin equipo — offsets en equipAttach.ts";
   syncGripSliders();
+  syncShieldGripSliders();
   syncAnimArmed();
 }
 
@@ -294,6 +300,92 @@ for (const el of [gripEls.x, gripEls.y, gripEls.z, gripEls.rx, gripEls.ry, gripE
   el?.addEventListener("input", applyGripFromUi);
 }
 
+const shieldGripEls = {
+  status: document.getElementById("shield-grip-status"),
+  x: document.getElementById("shield-x") as HTMLInputElement | null,
+  y: document.getElementById("shield-y") as HTMLInputElement | null,
+  z: document.getElementById("shield-z") as HTMLInputElement | null,
+  rx: document.getElementById("shield-rx") as HTMLInputElement | null,
+  ry: document.getElementById("shield-ry") as HTMLInputElement | null,
+  rz: document.getElementById("shield-rz") as HTMLInputElement | null,
+  s: document.getElementById("shield-s") as HTMLInputElement | null,
+  read: document.getElementById("shield-grip-readout"),
+};
+let shieldGripSyncing = false;
+
+function formatShieldGrip(t: ShieldGripTune): string {
+  return `shield  x ${t.x.toFixed(3)} y ${t.y.toFixed(3)} z ${t.z.toFixed(3)}  r ${t.rx.toFixed(3)} ${t.ry.toFixed(3)} ${t.rz.toFixed(3)}  s ${t.s.toFixed(2)}`;
+}
+
+function applyShieldGripFromUi(): void {
+  if (shieldGripSyncing) return;
+  const t = setShieldGrip({
+    x: parseFloat(shieldGripEls.x?.value ?? "0"),
+    y: parseFloat(shieldGripEls.y?.value ?? "0"),
+    z: parseFloat(shieldGripEls.z?.value ?? "0"),
+    rx: parseFloat(shieldGripEls.rx?.value ?? "0"),
+    ry: parseFloat(shieldGripEls.ry?.value ?? "0"),
+    rz: parseFloat(shieldGripEls.rz?.value ?? "0"),
+    s: parseFloat(shieldGripEls.s?.value ?? "1"),
+  });
+  const m = equipMeshes.offhand;
+  if (equipment.offhand?.kind === "shield") {
+    m.position.set(t.x, t.y, t.z);
+    m.rotation.set(t.rx, t.ry, t.rz);
+    m.scale.setScalar(t.s);
+  }
+  if (shieldGripEls.read) shieldGripEls.read.textContent = formatShieldGrip(t);
+  if (shieldGripEls.status) {
+    shieldGripEls.status.textContent =
+      equipment.offhand?.kind === "shield" ? "escudo activo — mové sliders" : "equipá un escudo";
+  }
+  try {
+    localStorage.setItem("fw.preview.shieldGrip", JSON.stringify(t));
+  } catch {
+    /* ignore */
+  }
+}
+
+function syncShieldGripSliders(): void {
+  const t = getShieldGrip();
+  shieldGripSyncing = true;
+  if (shieldGripEls.x) shieldGripEls.x.value = String(t.x);
+  if (shieldGripEls.y) shieldGripEls.y.value = String(t.y);
+  if (shieldGripEls.z) shieldGripEls.z.value = String(t.z);
+  if (shieldGripEls.rx) shieldGripEls.rx.value = String(t.rx);
+  if (shieldGripEls.ry) shieldGripEls.ry.value = String(t.ry);
+  if (shieldGripEls.rz) shieldGripEls.rz.value = String(t.rz);
+  if (shieldGripEls.s) shieldGripEls.s.value = String(t.s);
+  shieldGripSyncing = false;
+  if (shieldGripEls.read) shieldGripEls.read.textContent = formatShieldGrip(t);
+  if (shieldGripEls.status) {
+    shieldGripEls.status.textContent =
+      equipment.offhand?.kind === "shield" ? "escudo activo — mové sliders" : "equipá un escudo";
+  }
+}
+
+try {
+  const raw = localStorage.getItem("fw.preview.shieldGrip");
+  if (raw) {
+    const t = JSON.parse(raw) as ShieldGripTune;
+    if (t && typeof t.x === "number") setShieldGrip(t);
+  }
+} catch {
+  /* ignore */
+}
+
+for (const el of [
+  shieldGripEls.x,
+  shieldGripEls.y,
+  shieldGripEls.z,
+  shieldGripEls.rx,
+  shieldGripEls.ry,
+  shieldGripEls.rz,
+  shieldGripEls.s,
+]) {
+  el?.addEventListener("input", applyShieldGripFromUi);
+}
+
 rebuild();
 
 type GripName = "bootGripL" | "bootGripR" | "gloveGripL" | "gloveGripR";
@@ -329,6 +421,11 @@ function focusHands(): void {
   camera.position.set(0.7, 1.25, 0.95);
   controls.update();
 }
+function focusShield(): void {
+  controls.target.set(0.2, 0.85, 0.05);
+  camera.position.set(1.65, 1.15, 2.1);
+  controls.update();
+}
 function setTestBoots(style: BootsParams["style"], metalTone: BootsParams["metalTone"] = "none"): void {
   const b = createBootsItem((Math.random() * 1e9) | 0)!;
   const p = b.params as BootsParams;
@@ -339,6 +436,27 @@ function setTestBoots(style: BootsParams["style"], metalTone: BootsParams["metal
   equipment.boots = b;
   rebuild();
   focusFeet();
+}
+
+function setTestShield(
+  shape: ShieldParams["shape"],
+  material?: ShieldParams["material"],
+  paviseVar?: number,
+): void {
+  const s = createShieldItem((Math.random() * 1e9) | 0)!;
+  const p = s.params as ShieldParams;
+  p.shape = shape;
+  if (material) p.material = material;
+  // forzar variante por seed (pavise / traffic / realty)
+  if (paviseVar != null) p.seed = paviseVar;
+  // escudos altos: un poco más chicos en preview para verlos enteros
+  if (shape === "tower" || shape === "pavise" || shape === "shutter" || shape === "door") {
+    p.width = Math.min(p.width, 0.55);
+    p.height = Math.min(p.height, 1.05);
+  }
+  equipment.offhand = s;
+  rebuild();
+  focusShield();
 }
 
 /** TEMP: sliders empeine — bakear valores y borrar UI. */
@@ -408,8 +526,12 @@ document.getElementById("boot-style-btns")?.addEventListener("click", (ev) => {
       focusHands: typeof focusHands;
       rebuild: typeof rebuild;
       setTestBoots: typeof setTestBoots;
+      setTestShield: typeof setTestShield;
       setBootDetailTune: typeof setBootDetailTune;
       dumpWeaponGrips: typeof dumpWeaponGrips;
+      dumpShieldGrip: typeof dumpShieldGrip;
+      getShieldGrip: typeof getShieldGrip;
+      setShieldGrip: typeof setShieldGrip;
       renderer: THREE.WebGLRenderer;
       scene: THREE.Scene;
     };
@@ -425,9 +547,15 @@ document.getElementById("boot-style-btns")?.addEventListener("click", (ev) => {
   focusHands,
   rebuild,
   setTestBoots,
+  setTestShield,
   setBootDetailTune,
   dumpWeaponGrips,
+  dumpShieldGrip,
+  getShieldGrip,
+  setShieldGrip,
 };
+(window as unknown as { setTestShield: typeof setTestShield }).setTestShield = setTestShield;
+(window as unknown as { setTestBoots: typeof setTestBoots }).setTestBoots = setTestBoots;
 
 function fillWeaponCatalog(): void {
   const host = document.getElementById("weapon-catalog");
@@ -527,6 +655,75 @@ function fillWeaponCatalog(): void {
 }
 
 fillWeaponCatalog();
+
+function fillShieldCatalog(): void {
+  const host = document.getElementById("shield-catalog");
+  if (!host) return;
+  const rows: {
+    lbl: string;
+    shape: ShieldParams["shape"];
+    material?: ShieldParams["material"];
+    seed?: number;
+  }[] = [
+    { lbl: "Round", shape: "round" },
+    { lbl: "Heater", shape: "heater" },
+    { lbl: "Kite", shape: "kite" },
+    { lbl: "Buckler", shape: "buckler" },
+    { lbl: "Targe", shape: "targe" },
+    { lbl: "Torre", shape: "tower" },
+    { lbl: "Pavés", shape: "pavise", seed: 0 },
+    { lbl: "Pavés 2", shape: "pavise", seed: 1 },
+    { lbl: "Pavés 3", shape: "pavise", seed: 2 },
+    { lbl: "Tapa", shape: "lid", material: "sheet" },
+    { lbl: "Puerta", shape: "door", material: "sheet" },
+    { lbl: "Postigo madera", shape: "shutter", material: "wood" },
+    { lbl: "Postigo alu", shape: "shutter", material: "sheet" },
+    { lbl: "Platillo", shape: "cymbal", material: "metal" },
+    { lbl: "Vikingo", shape: "viking", material: "wood" },
+    { lbl: "Rodela", shape: "rotella", material: "sheet" },
+    { lbl: "Africano", shape: "african" },
+    { lbl: "STOP", shape: "traffic", material: "sheet", seed: 0 },
+    { lbl: "Curva", shape: "traffic", material: "sheet", seed: 2 },
+    { lbl: "Sinuoso", shape: "traffic", material: "sheet", seed: 3 },
+    { lbl: "Yield", shape: "traffic", material: "sheet", seed: 4 },
+    { lbl: "Pizzera", shape: "pizzaTray", material: "sheet" },
+    { lbl: "Alcantarilla", shape: "manhole", material: "sheet" },
+    { lbl: "Inodoro", shape: "toiletLid", material: "plastic" },
+    { lbl: "Pallet", shape: "pallet", material: "wood" },
+    { lbl: "Inmobiliaria", shape: "realtySign", material: "plastic", seed: 1 },
+    { lbl: "Disco arado", shape: "plowDisc", material: "sheet" },
+    { lbl: "Capó", shape: "carHood", material: "sheet" },
+    { lbl: "Hockey", shape: "hockeyPad", material: "plastic" },
+    { lbl: "Tortuga", shape: "turtleShell" },
+    { lbl: "Costillar", shape: "cowRibs" },
+    { lbl: "Solar", shape: "solarPanel", material: "sheet" },
+    { lbl: "Escotilla", shape: "subHatch", material: "sheet" },
+    { lbl: "Mesa plástico", shape: "plasticTable", material: "plastic" },
+    { lbl: "Tapa olla", shape: "potLid", material: "sheet" },
+  ];
+  for (const r of rows) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.classList.add("ok");
+    b.dataset.shield = r.shape;
+    if (r.material) b.dataset.mat = r.material;
+    if (r.seed != null) b.dataset.seed = String(r.seed);
+    b.textContent = r.lbl;
+    host.append(b);
+  }
+}
+fillShieldCatalog();
+
+document.getElementById("shield-catalog")?.addEventListener("click", (ev) => {
+  const t = (ev.target as HTMLElement).closest("button[data-shield]") as HTMLButtonElement | null;
+  if (!t?.dataset.shield) return;
+  const seed = t.dataset.seed != null ? Number(t.dataset.seed) : undefined;
+  setTestShield(
+    t.dataset.shield as ShieldParams["shape"],
+    (t.dataset.mat as ShieldParams["material"] | undefined) || undefined,
+    seed,
+  );
+});
 
 function makeItem(kind: string, sub?: string): ItemInstance {
   const seed = randomSwordSeed();

@@ -14,6 +14,7 @@ import type { HeroHandle } from "./loadHero";
 import {
   buildItemMesh,
   buildWornBeltMesh,
+  cloneFixedSneaker,
   disposeObject3D,
 } from "./itemMesh";
 import {
@@ -213,6 +214,42 @@ export function dumpWeaponGrips(): string {
 /** Offset local del arma / daga de segunda mano. */
 export const offhandHandOffset = { x: 0.4, y: 0.355, z: -0.04 };
 
+/** Empuñadura escudo (TEMP — tuneá en preview; bakear acá). */
+export type ShieldGripTune = {
+  x: number;
+  y: number;
+  z: number;
+  rx: number;
+  ry: number;
+  rz: number;
+  s: number;
+};
+
+const defaultShieldGrip: ShieldGripTune = {
+  x: 0,
+  y: -0.2,
+  z: 0.02,
+  rx: -0.0708,
+  ry: 0,
+  rz: Math.PI / 2,
+  s: 1.25,
+};
+
+let liveShieldGrip: ShieldGripTune | null = null;
+
+export function getShieldGrip(): ShieldGripTune {
+  return { ...(liveShieldGrip ?? defaultShieldGrip) };
+}
+
+export function setShieldGrip(t: Partial<ShieldGripTune>): ShieldGripTune {
+  liveShieldGrip = { ...getShieldGrip(), ...t };
+  return { ...liveShieldGrip };
+}
+
+export function dumpShieldGrip(): string {
+  return JSON.stringify(getShieldGrip(), null, 2);
+}
+
 /** Empuñadura a dos manos, por tipo. hx/hy/hz = mano izquierda en el arma; p/r = pose del arma en la derecha. */
 export type TwoHandTune = {
   hx: number;
@@ -326,10 +363,10 @@ export function attachEquippedVisuals(
   // OFFHAND
   if (o?.kind === "shield") {
     const mesh = buildItemMesh(o, { lights: true });
-    mesh.scale.setScalar(1.25);
-    // Frame de grip = palm (como mano dcha); offset viejo del grip escudo horneado
-    mesh.position.set(0, -0.2, 0.02);
-    mesh.rotation.set(-0.0708, 0, Math.PI / 2);
+    const g = getShieldGrip();
+    mesh.position.set(g.x, g.y, g.z);
+    mesh.rotation.set(g.rx, g.ry, g.rz);
+    mesh.scale.setScalar(g.s);
     next.offhand = replaceGripChild(hero.offhandGrip, meshes.offhand, mesh);
   } else if (o && (o.kind === "sword" || o.kind === "axe" || o.kind === "throw")) {
     const mesh = buildItemMesh(o, { lights: true });
@@ -385,13 +422,48 @@ export function attachEquippedVisuals(
     next.pants = replaceGripChild(hero.skinnedLayer, meshes.pants, new THREE.Group());
   }
 
-  if (b?.kind === "boots" && hero.bodySkins.length) {
-    const shell = buildSkinnedBoots(hero.bodySkins, b.params as BootsParams);
-    next.bootL = replaceGripChild(hero.skinnedLayer, meshes.bootL, shell);
-    next.bootR = replaceGripChild(hero.skinnedLayer, meshes.bootR, new THREE.Group());
-  } else {
-    next.bootL = replaceGripChild(hero.skinnedLayer, meshes.bootL, new THREE.Group());
-    next.bootR = replaceGripChild(hero.skinnedLayer, meshes.bootR, new THREE.Group());
+  {
+    const bootParams = b?.kind === "boots" ? (b.params as BootsParams) : null;
+    const useRigidSneaker = bootParams?.style === "sneaker";
+    const rigidL = useRigidSneaker ? cloneFixedSneaker(bootParams!, true) : null;
+    const rigidR = useRigidSneaker ? cloneFixedSneaker(bootParams!, false) : null;
+    // Limpiar el parent anterior (skinned ↔ bootGrip) al cambiar de modo.
+    const prevLParent = meshes.bootL.parent as THREE.Object3D | null;
+    const prevRParent = meshes.bootR.parent as THREE.Object3D | null;
+    if (rigidL && rigidR) {
+      if (prevLParent === hero.skinnedLayer) {
+        hero.skinnedLayer.remove(meshes.bootL);
+        disposeObject3D(meshes.bootL);
+      }
+      if (prevRParent === hero.skinnedLayer) {
+        hero.skinnedLayer.remove(meshes.bootR);
+        disposeObject3D(meshes.bootR);
+      }
+      next.bootL = replaceGripChild(hero.bootGripL, meshes.bootL.parent === hero.bootGripL ? meshes.bootL : new THREE.Group(), rigidL);
+      next.bootR = replaceGripChild(hero.bootGripR, meshes.bootR.parent === hero.bootGripR ? meshes.bootR : new THREE.Group(), rigidR);
+    } else if (b?.kind === "boots" && hero.bodySkins.length) {
+      if (prevLParent === hero.bootGripL) {
+        hero.bootGripL.remove(meshes.bootL);
+        disposeObject3D(meshes.bootL);
+      }
+      if (prevRParent === hero.bootGripR) {
+        hero.bootGripR.remove(meshes.bootR);
+        disposeObject3D(meshes.bootR);
+      }
+      const shell = buildSkinnedBoots(hero.bodySkins, bootParams!);
+      next.bootL = replaceGripChild(hero.skinnedLayer, meshes.bootL.parent === hero.skinnedLayer ? meshes.bootL : new THREE.Group(), shell);
+      next.bootR = replaceGripChild(hero.skinnedLayer, meshes.bootR.parent === hero.skinnedLayer ? meshes.bootR : new THREE.Group(), new THREE.Group());
+    } else {
+      if (prevLParent === hero.bootGripL) hero.bootGripL.remove(meshes.bootL);
+      if (prevRParent === hero.bootGripR) hero.bootGripR.remove(meshes.bootR);
+      if (prevLParent === hero.skinnedLayer) hero.skinnedLayer.remove(meshes.bootL);
+      if (prevRParent === hero.skinnedLayer) hero.skinnedLayer.remove(meshes.bootR);
+      disposeObject3D(meshes.bootL);
+      disposeObject3D(meshes.bootR);
+      next.bootL = new THREE.Group();
+      next.bootR = new THREE.Group();
+      hero.skinnedLayer.add(next.bootL, next.bootR);
+    }
   }
 
   if (gloves?.kind === "gloves" && hero.bodySkins.length) {

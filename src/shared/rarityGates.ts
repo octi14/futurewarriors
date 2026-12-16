@@ -170,17 +170,35 @@ export const THROW_RARITY: Partial<Record<ThrowParams["subtype"], RarityRange>> 
 
 /** Escudos: tapa / postigo abajo; torre y pavés arriba. */
 export const SHIELD_RARITY: Partial<Record<ShieldParams["shape"], RarityRange>> = {
-  lid: [1, 3], // tapa
-  shutter: [1, 4], // postigo
-  door: [1, 3], // puerta
-  buckler: [2, 5], // broquel
-  round: [3, 6], // redondo
-  targe: [3, 6], // tarja
-  heater: [4, 7], // de corazón
-  kite: [4, 7], // de cometa
-  tower: [6, 8], // torre
-  pavise: [7, 8], // pavés
-  cymbal: [1, 4], // platillo de batería
+  lid: [1, 3],
+  shutter: [1, 4],
+  door: [1, 3],
+  cymbal: [1, 4],
+  pizzaTray: [1, 3],
+  toiletLid: [1, 2],
+  pallet: [1, 3],
+  realtySign: [1, 3],
+  plasticTable: [1, 3],
+  potLid: [1, 3],
+  traffic: [1, 4],
+  manhole: [2, 4],
+  plowDisc: [2, 5],
+  carHood: [2, 5],
+  hockeyPad: [2, 5],
+  solarPanel: [2, 5],
+  cowRibs: [2, 5],
+  buckler: [2, 5],
+  viking: [3, 6],
+  rotella: [3, 6],
+  african: [3, 6],
+  round: [3, 6],
+  targe: [3, 6],
+  turtleShell: [4, 7],
+  subHatch: [4, 7],
+  heater: [4, 7],
+  kite: [4, 7],
+  tower: [6, 8],
+  pavise: [7, 8],
 };
 
 /** Botas: crocs/ojotas abajo; plate/greaves solo epic–legendary. */

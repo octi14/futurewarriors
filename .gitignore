@@ -5,5 +5,10 @@ dist
 .env
 .env.*
 tools/_tmp_geo
+tools/_tmp_osm_tiles/
+tools/_tmp_elev_tiles/
+tools/_tmp_terrarium/
+tools/_fix_airport_log.txt
+tools/blender/*.blend1
 
 .vercel

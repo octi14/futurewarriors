@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { Sky } from "three/examples/jsm/objects/Sky.js";
+import { biomeTint } from "../shared/biome";
 import { ELEMENT_COLORS } from "../shared/elements";
 import {
   ensureOsmUrban,
@@ -8,7 +9,7 @@ import {
   urbanCoverage,
   urbanEpochId,
 } from "../shared/osmUrban";
-import { hubsWithin, loadTransportHubs } from "../shared/transport";
+import { AP_HALO, hubsWithin, loadTransportHubs } from "../shared/transport";
 import type { PeerPos } from "../shared/api";
 import type { CombatAnimKind } from "../shared/types";
 import {
@@ -95,9 +96,13 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   let firstPerson = false;
   let fpPitch = -0.28;
   const _fpEye = new THREE.Vector3();
+  const _fpTarget = new THREE.Vector3();
   const _tpPos = new THREE.Vector3();
   const _tpLook = new THREE.Vector3();
   let snapThirdPerson = false;
+  let snapFirstPerson = false;
+  let fpGroundY = 0;
+  let fpGroundReady = false;
   let bodyYaw = 0;
   let bodyYawReady = false;
   function lerpAng(a: number, b: number, t: number): number {
@@ -108,6 +113,10 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   }
   function setFirstPerson(on: boolean): void {
     if (firstPerson && !on) snapThirdPerson = true;
+    if (!firstPerson && on) {
+      snapFirstPerson = true;
+      fpGroundReady = false;
+    }
     firstPerson = on;
     fpPitch = on ? -0.28 : -0.12;
     camera.fov = on ? 72 : 58;
@@ -911,12 +920,26 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   let lastUrbanEpoch = -1;
   let lastRoadDrapeAt = 0;
 
-  const buildRoadRibbon = (pts: { x: number; z: number }[], width: number): THREE.BufferGeometry | null => {
+  const buildRoadRibbon = (
+    pts: { x: number; z: number }[],
+    width: number,
+    bridge = false,
+  ): THREE.BufferGeometry | null => {
     if (pts.length < 2) return null;
     const half = width * 0.5;
     const pos: number[] = [];
     const idx: number[] = [];
     let vi = 0;
+    // Puentes: deck continuo elevado (suave) por encima del agua/valle.
+    let deckY = -Infinity;
+    if (bridge) {
+      for (const p of pts) {
+        const th = sampleTerrain(p.x, p.z);
+        const base = th.water ? th.surface : th.h;
+        deckY = Math.max(deckY, base + (th.water ? 2.8 : 1.15));
+      }
+      if (!Number.isFinite(deckY)) deckY = 2;
+    }
     for (let i = 0; i < pts.length; i++) {
       const p = pts[i]!;
       const prev = pts[Math.max(0, i - 1)]!;
@@ -929,8 +952,8 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       const nx = -tz;
       const nz = tx;
       const th = sampleTerrain(p.x, p.z);
-      // Ligero offset; polygonOffset evita z-fight sin “levitar”.
-      const y = (th.water ? th.surface : th.h) + 0.18;
+      const ground = (th.water ? th.surface : th.h) + 0.18;
+      const y = bridge ? Math.max(deckY, ground + 0.9) : ground;
       pos.push(p.x + nx * half, y, p.z + nz * half);
       pos.push(p.x - nx * half, y, p.z - nz * half);
       if (i > 0) {
@@ -962,7 +985,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       if (c instanceof THREE.Mesh) c.geometry.dispose();
     }
     for (const r of getUrbanRoads()) {
-      const geo = buildRoadRibbon(r.pts, r.width);
+      const geo = buildRoadRibbon(r.pts, r.width, !!r.bridge);
       if (!geo) continue;
       const mat = r.kind === "motorway" || r.kind === "trunk" ? roadMatPaved : roadMat;
       const mesh = new THREE.Mesh(geo, mat);
@@ -1225,21 +1248,294 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     }
   };
 
-  const apMat = new THREE.MeshStandardMaterial({ color: 0x9aa3ad, roughness: 0.55, metalness: 0.2 });
-  const apMark = new THREE.MeshStandardMaterial({ color: 0xd8e6f2, roughness: 0.4, metalness: 0.05 });
+  const apAsphalt = new THREE.MeshStandardMaterial({ color: 0x2a2e34, roughness: 0.92, metalness: 0.05 });
+  const apMark = new THREE.MeshStandardMaterial({ color: 0xe8eef4, roughness: 0.55, metalness: 0.08 });
+  const apConcrete = new THREE.MeshStandardMaterial({ color: 0x6a7078, roughness: 0.85, metalness: 0.08 });
+  const apGlass = new THREE.MeshStandardMaterial({
+    color: 0x6ec8e8,
+    roughness: 0.25,
+    metalness: 0.35,
+    emissive: 0x143048,
+    emissiveIntensity: 0.35,
+  });
+  const apLightW = new THREE.MeshStandardMaterial({
+    color: 0xfff4d0,
+    emissive: 0xffe8a0,
+    emissiveIntensity: 1.4,
+    roughness: 0.4,
+  });
+  const apLightB = new THREE.MeshStandardMaterial({
+    color: 0x60a0ff,
+    emissive: 0x2060ff,
+    emissiveIntensity: 1.6,
+    roughness: 0.35,
+  });
+  const apBeacon = new THREE.MeshStandardMaterial({
+    color: 0xff6060,
+    emissive: 0xff2020,
+    emissiveIntensity: 2.2,
+    roughness: 0.3,
+  });
+  const apLightG = new THREE.MeshStandardMaterial({
+    color: 0x80ff90,
+    emissive: 0x20ff50,
+    emissiveIntensity: 1.5,
+    roughness: 0.35,
+  });
   const ptMat = new THREE.MeshStandardMaterial({ color: 0x5a4a3a, roughness: 0.7 });
   const ptWater = new THREE.MeshStandardMaterial({ color: 0x2a6a88, roughness: 0.35, metalness: 0.15 });
-  function makeAirportMarker(): THREE.Group {
+  const apGeoRunway = new THREE.BoxGeometry(92, 0.16, 9);
+  const apGeoDash = new THREE.BoxGeometry(2.4, 0.05, 0.45);
+  const apGeoTaxi = new THREE.BoxGeometry(8, 0.14, 22);
+  const apGeoApron = new THREE.BoxGeometry(28, 0.13, 18);
+  const apGeoFloor = new THREE.BoxGeometry(22, 0.12, 18);
+  const apGeoWall = new THREE.BoxGeometry(1, 1, 1);
+  const apGeoTower = new THREE.CylinderGeometry(1.1, 1.4, 11, 8);
+  const apGeoCab = new THREE.CylinderGeometry(2.2, 1.9, 2.0, 8);
+  const apGeoBeacon = new THREE.SphereGeometry(0.4, 8, 6);
+  const apGeoBulb = new THREE.BoxGeometry(0.28, 0.18, 0.28);
+  const apHaloMat = new THREE.MeshBasicMaterial({
+    color: 0x66ffaa,
+    transparent: true,
+    opacity: 0.85,
+    depthWrite: false,
+    depthTest: false,
+    fog: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+  });
+  const apDoorMat = new THREE.MeshStandardMaterial({
+    color: 0x7a9098,
+    metalness: 0.35,
+    roughness: 0.4,
+    transparent: true,
+    opacity: 0.82,
+  });
+  const apDoorFrameMat = new THREE.MeshStandardMaterial({ color: 0x3a4048, roughness: 0.65, metalness: 0.2 });
+  const apInteriorMat = new THREE.MeshStandardMaterial({ color: 0x5a6068, roughness: 0.9 });
+  /** Offset torre/faro en el layout del aeropuerto. */
+  const AP_TOWER = { x: 16, z: 26, y: 13.5 };
+  const AP_FULL_R = 220;
+  const AP_BEACON_R = 9000;
+  const beaconGlowTex = (() => {
+    const c = document.createElement("canvas");
+    c.width = c.height = 64;
+    const ctx = c.getContext("2d")!;
+    const g = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
+    g.addColorStop(0, "rgba(255,255,255,1)");
+    g.addColorStop(0.25, "rgba(255,255,220,0.95)");
+    g.addColorStop(0.55, "rgba(255,220,120,0.35)");
+    g.addColorStop(1, "rgba(255,200,80,0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 64, 64);
+    const t = new THREE.CanvasTexture(c);
+    t.colorSpace = THREE.SRGBColorSpace;
+    return t;
+  })();
+  /** Faro aeropuerto: blanco → pausa → verde → pausa (ciclo ~2 s). */
+  function airportBeaconFlash(tSec: number): { on: boolean; color: number } {
+    const u = tSec % 2;
+    if (u < 0.11) return { on: true, color: 0xffffff };
+    if (u < 0.42) return { on: false, color: 0xffffff };
+    if (u < 0.53) return { on: true, color: 0x50ff90 };
+    return { on: false, color: 0xffffff };
+  }
+  function makeAirportFarBeacon(): THREE.Group {
     const g = new THREE.Group();
-    const strip = new THREE.Mesh(new THREE.BoxGeometry(22, 0.12, 3.2), apMat);
-    const tower = new THREE.Mesh(new THREE.BoxGeometry(0.9, 4.2, 0.9), apMark);
-    tower.position.set(8.5, 2.1, 2.4);
-    g.add(strip, tower);
-    g.traverse((o) => {
-      if (o instanceof THREE.Mesh) o.castShadow = o.receiveShadow = true;
+    const shaft = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.9, 1.2, 12, 6),
+      new THREE.MeshBasicMaterial({ color: 0x6a7078, fog: true, transparent: true }),
+    );
+    shaft.position.set(AP_TOWER.x, 6, AP_TOWER.z);
+    g.add(shaft);
+    const cab = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.6, 1.4, 1.6, 6),
+      new THREE.MeshBasicMaterial({ color: 0x8ec8e0, fog: true }),
+    );
+    cab.position.set(AP_TOWER.x, 12.4, AP_TOWER.z);
+    g.add(cab);
+    const sprMat = new THREE.SpriteMaterial({
+      map: beaconGlowTex,
+      color: 0xffffff,
+      transparent: true,
+      depthWrite: false,
+      fog: false,
+      blending: THREE.AdditiveBlending,
+      opacity: 1,
     });
+    const spr = new THREE.Sprite(sprMat);
+    spr.position.set(AP_TOWER.x, AP_TOWER.y, AP_TOWER.z);
+    spr.scale.setScalar(24);
+    spr.renderOrder = 10;
+    g.add(spr);
+    g.userData.sprite = spr;
+    g.userData.shaft = shaft;
     return g;
   }
+  function makeAirportMarker(): THREE.Group {
+    const g = new THREE.Group();
+    // Pista larga
+    const runway = new THREE.Mesh(apGeoRunway, apAsphalt);
+    runway.position.set(0, 0.08, 0);
+    g.add(runway);
+    for (let i = -12; i <= 12; i++) {
+      const dash = new THREE.Mesh(apGeoDash, apMark);
+      dash.position.set(i * 3.4, 0.17, 0);
+      g.add(dash);
+    }
+    for (let i = -10; i <= 10; i += 2) {
+      for (const side of [-4.2, 4.2] as const) {
+        const bulb = new THREE.Mesh(apGeoBulb, i % 4 === 0 ? apLightW : apLightB);
+        bulb.position.set(i * 4, 0.28, side);
+        bulb.castShadow = false;
+        g.add(bulb);
+      }
+    }
+    for (const z of [-3, -1, 1, 3]) {
+      const thr = new THREE.Mesh(apGeoBulb, apLightG);
+      thr.position.set(-44, 0.25, z);
+      g.add(thr);
+    }
+    // Calle de rodaje + plataforma
+    const taxi = new THREE.Mesh(apGeoTaxi, apAsphalt);
+    taxi.position.set(10, 0.07, 12);
+    g.add(taxi);
+    const apron = new THREE.Mesh(apGeoApron, apConcrete);
+    apron.position.set(0, 0.065, 14);
+    g.add(apron);
+    // Terminal enterable: piso + 3 paredes + techo (entrada por -Z hacia la pista)
+    const floor = new THREE.Mesh(apGeoFloor, apInteriorMat);
+    floor.position.set(0, 0.12, 22);
+    g.add(floor);
+    const wallH = 4.2;
+    const mkWall = (w: number, d: number, x: number, z: number) => {
+      const m = new THREE.Mesh(apGeoWall, apConcrete);
+      m.scale.set(w, wallH, d);
+      m.position.set(x, wallH * 0.5, z);
+      g.add(m);
+      return m;
+    };
+    mkWall(22, 0.45, 0, 30.8); // fondo
+    mkWall(0.45, 18, -10.8, 22); // izq
+    mkWall(0.45, 18, 10.8, 22); // der
+    // Frontal: paneles laterales + puerta batiente doble (hueco ~6.4)
+    mkWall(7.6, 0.45, -8.4, 13.2);
+    mkWall(7.6, 0.45, 8.4, 13.2);
+    const lintel = new THREE.Mesh(apGeoWall, apConcrete);
+    lintel.scale.set(7.2, 1.1, 0.45);
+    lintel.position.set(0, 3.55, 13.2);
+    g.add(lintel);
+    const doorW = 3.15;
+    const doorH = 3.15;
+    const mkLeaf = (side: -1 | 1) => {
+      const hinge = new THREE.Group();
+      hinge.position.set(side * doorW, 0, 13.2);
+      const leaf = new THREE.Mesh(new THREE.BoxGeometry(doorW, doorH, 0.1), apDoorMat.clone());
+      leaf.position.set(side * (-doorW * 0.5), doorH * 0.5, 0);
+      const frame = new THREE.Mesh(new THREE.BoxGeometry(0.12, doorH, 0.14), apDoorFrameMat);
+      frame.position.set(side * (-0.06), doorH * 0.5, 0.02);
+      const handle = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.35, 0.12), apDoorFrameMat);
+      handle.position.set(side * (-doorW * 0.78), doorH * 0.48, 0.1);
+      hinge.add(leaf, frame, handle);
+      g.add(hinge);
+      return hinge;
+    };
+    const doorL = mkLeaf(-1);
+    const doorR = mkLeaf(1);
+    const roof = new THREE.Mesh(new THREE.BoxGeometry(22.5, 0.35, 18.5), apConcrete);
+    roof.position.set(0, wallH + 0.2, 22);
+    g.add(roof);
+    // Fachada vidrio interior
+    const glassL = new THREE.Mesh(new THREE.BoxGeometry(6.5, 2.6, 0.12), apGlass);
+    glassL.position.set(-6.5, 1.8, 13.5);
+    g.add(glassL);
+    const glassR = new THREE.Mesh(new THREE.BoxGeometry(6.5, 2.6, 0.12), apGlass);
+    glassR.position.set(6.5, 1.8, 13.5);
+    g.add(glassR);
+    // Torre
+    const tower = new THREE.Mesh(apGeoTower, apConcrete);
+    tower.position.set(AP_TOWER.x, 5.5, AP_TOWER.z);
+    g.add(tower);
+    const cab = new THREE.Mesh(apGeoCab, apGlass);
+    cab.position.set(AP_TOWER.x, 12.2, AP_TOWER.z);
+    g.add(cab);
+    const beacon = new THREE.Mesh(
+      apGeoBeacon,
+      new THREE.MeshBasicMaterial({ color: 0xffffff, fog: false }),
+    );
+    beacon.position.set(AP_TOWER.x, AP_TOWER.y, AP_TOWER.z);
+    g.add(beacon);
+    const nearSprMat = new THREE.SpriteMaterial({
+      map: beaconGlowTex,
+      color: 0xffffff,
+      transparent: true,
+      depthWrite: false,
+      fog: false,
+      blending: THREE.AdditiveBlending,
+      opacity: 1,
+    });
+    const nearSpr = new THREE.Sprite(nearSprMat);
+    nearSpr.position.set(AP_TOWER.x, AP_TOWER.y, AP_TOWER.z);
+    nearSpr.scale.setScalar(10);
+    nearSpr.renderOrder = 10;
+    g.add(nearSpr);
+    // Halo GTA (piso) — compra de pasajes
+    const halo = new THREE.Mesh(new THREE.RingGeometry(0.7, 2.05, 40), apHaloMat.clone());
+    halo.rotation.x = -Math.PI / 2;
+    halo.position.set(AP_HALO.x, 0.38, AP_HALO.z);
+    halo.renderOrder = 20;
+    g.add(halo);
+    const haloCore = new THREE.Mesh(
+      new THREE.CircleGeometry(0.65, 28),
+      new THREE.MeshBasicMaterial({
+        color: 0xb8ffe0,
+        transparent: true,
+        opacity: 0.55,
+        depthWrite: false,
+        depthTest: false,
+        fog: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+      }),
+    );
+    haloCore.rotation.x = -Math.PI / 2;
+    haloCore.position.set(AP_HALO.x, 0.36, AP_HALO.z);
+    haloCore.renderOrder = 20;
+    g.add(haloCore);
+    const haloGlow = new THREE.Mesh(
+      new THREE.CircleGeometry(2.4, 28),
+      new THREE.MeshBasicMaterial({
+        color: 0x44ff99,
+        transparent: true,
+        opacity: 0.22,
+        depthWrite: false,
+        depthTest: false,
+        fog: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+      }),
+    );
+    haloGlow.rotation.x = -Math.PI / 2;
+    haloGlow.position.set(AP_HALO.x, 0.34, AP_HALO.z);
+    haloGlow.renderOrder = 19;
+    g.add(haloGlow);
+    g.traverse((o) => {
+      if (o instanceof THREE.Mesh) {
+        o.castShadow = o === runway || o === tower || o === roof;
+        o.receiveShadow = true;
+      }
+    });
+    g.userData.beacon = beacon;
+    g.userData.beaconSpr = nearSpr;
+    g.userData.halo = halo;
+    g.userData.haloCore = haloCore;
+    g.userData.haloGlow = haloGlow;
+    g.userData.doorL = doorL;
+    g.userData.doorR = doorR;
+    g.userData.doorOpen = 0;
+    return g;
+  }
+  const airportFar = new Map<string, THREE.Group>();
   function makePortMarker(): THREE.Group {
     const g = new THREE.Group();
     const dock = new THREE.Mesh(new THREE.BoxGeometry(14, 0.35, 4.2), ptMat);
@@ -1252,10 +1548,56 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     });
     return g;
   }
+  const taxiBodyMat = new THREE.MeshStandardMaterial({ color: 0xe8b820, roughness: 0.55, metalness: 0.15 });
+  const taxiDarkMat = new THREE.MeshStandardMaterial({ color: 0x1a1a1a, roughness: 0.7 });
+  const taxiGlassMat = new THREE.MeshStandardMaterial({
+    color: 0x88c8e8,
+    roughness: 0.25,
+    metalness: 0.2,
+    transparent: true,
+    opacity: 0.75,
+  });
+  function makeTaxiMesh(): THREE.Group {
+    const g = new THREE.Group();
+    const body = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.55, 3.4), taxiBodyMat);
+    body.position.y = 0.55;
+    const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.55, 0.55, 1.6), taxiGlassMat);
+    cabin.position.set(0, 1.05, -0.15);
+    const roof = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.18, 0.7), taxiBodyMat);
+    roof.position.set(0, 1.42, -0.1);
+    const sign = new THREE.Mesh(
+      new THREE.BoxGeometry(0.55, 0.22, 0.35),
+      new THREE.MeshStandardMaterial({ color: 0x111111, emissive: 0xffaa00, emissiveIntensity: 0.7 }),
+    );
+    sign.position.set(0, 1.58, -0.1);
+    for (const [x, z] of [
+      [-0.7, 1.1],
+      [0.7, 1.1],
+      [-0.7, -1.1],
+      [0.7, -1.1],
+    ] as const) {
+      const w = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 0.22, 8), taxiDarkMat);
+      w.rotation.z = Math.PI / 2;
+      w.position.set(x, 0.28, z);
+      g.add(w);
+    }
+    g.add(body, cabin, roof, sign);
+    g.traverse((o) => {
+      if (o instanceof THREE.Mesh) {
+        o.castShadow = true;
+        o.receiveShadow = true;
+      }
+    });
+    return g;
+  }
   const hubMeshes = new Map<string, THREE.Object3D>();
 
   const playerMesh = new THREE.Group();
   scene.add(playerMesh);
+  const playerTaxi = makeTaxiMesh();
+  playerTaxi.visible = false;
+  playerTaxi.rotation.y = Math.PI;
+  playerMesh.add(playerTaxi);
 
   await preloadFixedWeapons();
   const hero = await createHero();
@@ -1406,13 +1748,21 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     renderer.setSize(w, h, false);
   }
 
-  function ensureAi(id: string): AiBodyHandle {
+  const aiTint = new Map<string, number>();
+  function ensureAi(id: string, tint = 0x3d6b32): AiBodyHandle {
     let h = aiMeshes.get(id);
+    if (h && aiTint.get(id) !== tint) {
+      scene.remove(h.root);
+      h.dispose();
+      aiMeshes.delete(id);
+      h = undefined;
+    }
     if (!h) {
-      h = createAiBody(0x3d6b32);
+      h = createAiBody(tint);
       h.root.scale.setScalar(0.62);
       scene.add(h.root);
       aiMeshes.set(id, h);
+      aiTint.set(id, tint);
     }
     return h;
   }
@@ -1611,21 +1961,38 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     );
     tickHangChains(playerMesh, dt);
 
-    shake = Math.max(0, shake - 0.016);
+    shake = Math.max(0, shake - dt * 2.8);
     if (firstPerson && p.alive) {
-      const bob = p.moving ? Math.sin(p.walkPhase * 2) * (p.running ? 0.028 : 0.016) : 0;
-      hero.getEyeWorld(_fpEye);
-      _fpEye.y += bob;
+      // Ojo estable (no hueso animado): el head bone tiembla con walk/combat.
+      if (!fpGroundReady) {
+        fpGroundY = groundY;
+        fpGroundReady = true;
+      } else {
+        fpGroundY += (groundY - fpGroundY) * (1 - Math.exp(-14 * dt));
+      }
+      const eyeH = p.crouching ? 0.95 : 1.58;
+      const bob = p.moving ? Math.sin(p.walkPhase * 2) * (p.running ? 0.012 : 0.007) : 0;
       const fx = -Math.sin(p.facing);
       const fz = -Math.cos(p.facing);
-      _fpEye.x += fx * 0.05;
-      _fpEye.z += fz * 0.05;
+      _fpTarget.set(
+        p.pos.x + fx * 0.06,
+        fpGroundY + p.height + eyeH + bob,
+        p.pos.y + fz * 0.06,
+      );
+      if (snapFirstPerson) {
+        _fpEye.copy(_fpTarget);
+        snapFirstPerson = false;
+      } else {
+        _fpEye.lerp(_fpTarget, 1 - Math.exp(-22 * dt));
+      }
       const cp = Math.cos(fpPitch);
       const sp = Math.sin(fpPitch);
       camera.position.copy(_fpEye);
-      if (shake > 0) {
-        camera.position.x += (Math.random() - 0.5) * shake * 0.45;
-        camera.position.y += (Math.random() - 0.5) * shake * 0.28;
+      if (shake > 0.002) {
+        // Shake suave y determinista (sin Math.random por frame).
+        const t = performance.now() * 0.001;
+        camera.position.x += Math.sin(t * 38) * shake * 0.12;
+        camera.position.y += Math.cos(t * 31) * shake * 0.08;
       }
       camera.lookAt(_fpEye.x + fx * cp, _fpEye.y + sp, _fpEye.z + fz * cp);
     } else {
@@ -1677,7 +2044,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       const show = world.spawned && (ai.alive || ai.deathTimer > 0);
       if (!show) continue;
       presentIds.add(ai.id);
-      const body = ensureAi(ai.id);
+      const body = ensureAi(ai.id, biomeTint(ai.biome ?? "plains"));
       body.root.visible = true;
       body.root.position.x = ai.pos.x;
       body.root.position.y = sampleTerrain(ai.pos.x, ai.pos.y).h;
@@ -1773,6 +2140,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         scene.remove(body.root);
         body.dispose();
         aiMeshes.delete(id);
+        aiTint.delete(id);
       }
     }
 
@@ -1863,8 +2231,18 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       }
     }
 
-    const nearHubs = hubsWithin(p.pos.x, p.pos.y, 260);
+    const inTaxi = !!world.taxi;
+    playerTaxi.visible = inTaxi;
+    hero.root.visible = !inTaxi;
+
+    const nearHubs = hubsWithin(p.pos.x, p.pos.y, AP_FULL_R);
+    const farAirports = hubsWithin(p.pos.x, p.pos.y, AP_BEACON_R).filter((n) => n.hub.kind === "airport");
     const hubIds = new Set<string>();
+    const farIds = new Set<string>();
+    const tSec = performance.now() * 0.001;
+    const beaconFlash = airportBeaconFlash(tSec);
+    const pulse = 0.55 + 0.45 * Math.sin(tSec * 4.2);
+
     for (const n of nearHubs) {
       hubIds.add(n.hub.id);
       let mesh = hubMeshes.get(n.hub.id);
@@ -1874,13 +2252,105 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         hubMeshes.set(n.hub.id, mesh);
       }
       const th = sampleTerrain(n.x, n.z);
-      mesh.position.set(n.x, th.h, n.z);
-      mesh.visible = !th.water || n.hub.kind === "port";
+      const onWater = th.water;
+      mesh.visible = n.hub.kind === "port" || !onWater;
+      const y = onWater && n.hub.kind === "port" ? th.surface : th.h;
+      mesh.position.set(n.x, y, n.z);
+      if (n.hub.kind === "airport" && mesh.visible) {
+        const beacon = mesh.userData.beacon as THREE.Mesh | undefined;
+        const spr = mesh.userData.beaconSpr as THREE.Sprite | undefined;
+        if (beacon?.material instanceof THREE.MeshBasicMaterial) {
+          beacon.visible = beaconFlash.on;
+          beacon.material.color.setHex(beaconFlash.color);
+        }
+        if (spr) {
+          spr.visible = beaconFlash.on;
+          spr.material.color.setHex(beaconFlash.color);
+          spr.material.opacity = beaconFlash.on ? 1 : 0;
+          spr.scale.setScalar(10 + pulse * 4);
+        }
+        const halo = mesh.userData.halo as THREE.Mesh | undefined;
+        const haloCore = mesh.userData.haloCore as THREE.Mesh | undefined;
+        const haloGlow = mesh.userData.haloGlow as THREE.Mesh | undefined;
+        const hy = 0.38;
+        if (halo?.material instanceof THREE.MeshBasicMaterial) {
+          halo.material.opacity = 0.55 + pulse * 0.4;
+          halo.rotation.z = tSec * 0.85;
+          halo.position.set(AP_HALO.x, hy, AP_HALO.z);
+          halo.scale.setScalar(0.92 + pulse * 0.12);
+        }
+        if (haloCore?.material instanceof THREE.MeshBasicMaterial) {
+          haloCore.material.opacity = 0.35 + pulse * 0.4;
+          haloCore.position.set(AP_HALO.x, hy - 0.02, AP_HALO.z);
+        }
+        if (haloGlow?.material instanceof THREE.MeshBasicMaterial) {
+          haloGlow.material.opacity = 0.12 + pulse * 0.18;
+          haloGlow.position.set(AP_HALO.x, hy - 0.04, AP_HALO.z);
+          haloGlow.scale.setScalar(0.95 + pulse * 0.2);
+        }
+        const doorL = mesh.userData.doorL as THREE.Group | undefined;
+        const doorR = mesh.userData.doorR as THREE.Group | undefined;
+        if (doorL && doorR) {
+          const lx = p.pos.x - mesh.position.x;
+          const lz = p.pos.y - mesh.position.z;
+          const dDoor = Math.hypot(lx, lz - 13.2);
+          const want = dDoor < 5.2 ? 1 : 0;
+          const cur = Number(mesh.userData.doorOpen) || 0;
+          const open = cur + (want - cur) * 0.2;
+          mesh.userData.doorOpen = open;
+          const ang = open * (Math.PI * 0.72);
+          doorL.rotation.y = -ang;
+          doorR.rotation.y = ang;
+        }
+      }
     }
     for (const [id, mesh] of hubMeshes) {
       if (!hubIds.has(id)) {
         scene.remove(mesh);
         hubMeshes.delete(id);
+      }
+    }
+
+    // LOD lejano: solo torre + faro (visible casi al límite de la niebla / cámara).
+    for (const n of farAirports) {
+      if (hubIds.has(n.hub.id)) {
+        const far = airportFar.get(n.hub.id);
+        if (far) far.visible = false;
+        continue;
+      }
+      farIds.add(n.hub.id);
+      let far = airportFar.get(n.hub.id);
+      if (!far) {
+        far = makeAirportFarBeacon();
+        scene.add(far);
+        airportFar.set(n.hub.id, far);
+      }
+      const th = sampleTerrain(n.x, n.z);
+      if (th.water) {
+        far.visible = false;
+        continue;
+      }
+      far.visible = true;
+      far.position.set(n.x, th.h, n.z);
+      const spr = far.userData.sprite as THREE.Sprite;
+      const shaft = far.userData.shaft as THREE.Object3D;
+      // Torre se atenúa con la distancia; el sprite crece para seguir leyéndose.
+      const fadeTower = Math.max(0, 1 - n.d / 2800);
+      shaft.visible = fadeTower > 0.08;
+      if (shaft instanceof THREE.Mesh && shaft.material instanceof THREE.MeshBasicMaterial) {
+        shaft.material.opacity = fadeTower;
+        shaft.material.transparent = fadeTower < 0.99;
+      }
+      spr.visible = beaconFlash.on;
+      spr.material.color.setHex(beaconFlash.color);
+      spr.material.opacity = beaconFlash.on ? Math.min(1, 0.55 + n.d / 4000) : 0;
+      const scr = Math.min(220, Math.max(14, n.d * 0.032));
+      spr.scale.setScalar(beaconFlash.on ? scr : 0.01);
+    }
+    for (const [id, far] of airportFar) {
+      if (!farIds.has(id) && !hubIds.has(id)) {
+        scene.remove(far);
+        airportFar.delete(id);
       }
     }
 

@@ -67,6 +67,8 @@ export function bindHud(handlers: {
   onBuyStat: (stat: CoreStatId) => void;
   onToggleMap: () => void;
   onPickTravelHub?: (hubId: string) => void;
+  onAcceptTravel?: () => void;
+  onBackTravelConfirm?: () => void;
 }): {
   update: (world: WorldState, project: ProjectFn) => void;
   setPeers: (peers: PeerPos[]) => void;
@@ -269,6 +271,8 @@ export function bindHud(handlers: {
     e.preventDefault();
     handlers.onPickTravelHub?.(el.dataset.hub);
   });
+  document.getElementById("tc-go")?.addEventListener("click", () => handlers.onAcceptTravel?.());
+  document.getElementById("tc-back")?.addEventListener("click", () => handlers.onBackTravelConfirm?.());
   worldMapView.addEventListener(
     "wheel",
     (e) => {
@@ -675,7 +679,27 @@ export function bindHud(handlers: {
     syncGeoMap(p.pos.x, p.pos.y, p.facing, document.body.classList.contains("fps"));
     const geo = gameToLatLon(p.pos.x, p.pos.y);
     const travel = world.travel;
-    if (travel) world.mapOpen = true;
+    const tcEl = document.getElementById("travel-confirm");
+    if (travel?.mode === "confirm" && travel.to) {
+      if (tcEl) {
+        tcEl.classList.add("show");
+        const from = document.getElementById("tc-from");
+        const to = document.getElementById("tc-to");
+        const cost = document.getElementById("tc-cost");
+        const dur = document.getElementById("tc-dur");
+        if (from) from.textContent = travel.from.city;
+        if (to) to.textContent = travel.to.city;
+        if (cost) cost.innerHTML = `${TRAVEL_COST}<span class="coin">🪙</span>`;
+        if (dur) {
+          const sec = Math.max(1, Math.round(travel.duration));
+          dur.textContent = sec >= 60 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${sec}s`;
+        }
+      }
+      world.mapOpen = false;
+    } else if (tcEl) {
+      tcEl.classList.remove("show");
+    }
+    if (travel?.mode === "picking" || travel?.mode === "inflight") world.mapOpen = true;
     if (world.mapOpen) {
       if (!worldMapEl.classList.contains("open")) {
         wmLat = geo.lat;

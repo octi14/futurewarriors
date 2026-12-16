@@ -1,8 +1,12 @@
+import { classifyBiome, elevCached, isWaterElev, prefetchElev } from "./elevCache.js";
+
 const WORLD_SCALE = 1 / 15;
 const M_PER_DEG = 111_320;
 const BUG_COUNT = 5;
-const AI_SPAWN_MIN = 1;
+const AI_SPAWN_MIN = 16;
 const AI_SPAWN_MAX = 58;
+/** Separación mínima entre bichos vivos (evita 4–5 apilados). */
+const AI_SEP = 7.5;
 const AI_DESPAWN_R = 95;
 const AI_RESPAWN = 1;
 const AI_CORPSE = 3.2;
@@ -36,15 +40,26 @@ function nid(prefix) {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function makeAi(lat, lon, role) {
+function makeAi(lat, lon, role, biome = "plains") {
   const bug = role === "bug";
-  const tier = bug ? Math.floor(Math.random() * 3) : 2 + Math.floor(Math.random() * 4);
-  const speed = bug ? 1.6 + (tier % 2) * 0.25 : 2.2 + (tier % 3) * 0.2;
-  const maxHp = bug ? 28 + tier * 4 : 70 + tier * 8;
+  const elite = bug && biome !== "plains";
+  const tier = bug
+    ? elite
+      ? 2 + Math.floor(Math.random() * 4)
+      : Math.floor(Math.random() * 3)
+    : 2 + Math.floor(Math.random() * 4);
+  const t = elite ? tier + 4 : tier;
+  const speed = bug
+    ? elite
+      ? 2.0 + (t % 3) * 0.22
+      : 1.6 + (tier % 2) * 0.25
+    : 2.2 + (tier % 3) * 0.2;
+  const maxHp = bug ? (elite ? 48 + t * 7 : 28 + tier * 4) : 70 + tier * 8;
   const ang = Math.random() * Math.PI * 2;
   return {
     id: nid("ai"),
     role,
+    biome: bug ? biome : undefined,
     lat,
     lon,
     facing: 0,
@@ -78,15 +93,18 @@ function emptyWorld() {
   };
 }
 
-function spawnNear(players, oLat, oLon) {
+function spawnNear(players, oLat, oLon, ais = []) {
   if (!players.length) return null;
-  for (let n = 0; n < 14; n++) {
+  for (let n = 0; n < 22; n++) {
     const a = players[Math.floor(Math.random() * players.length)];
     const ag = toGame(a.lat, a.lon, oLat, oLon);
     const ang = Math.random() * Math.PI * 2;
     const r = AI_SPAWN_MIN + Math.random() * (AI_SPAWN_MAX - AI_SPAWN_MIN);
     const x = ag.x + Math.cos(ang) * r;
     const z = ag.z + Math.sin(ang) * r;
+    const ll = toLatLon(x, z, oLat, oLon);
+    const elev = elevCached(ll.lat, ll.lon);
+    if (isWaterElev(elev)) continue;
     let nearOk = false;
     let tooClose = false;
     for (const p of players) {
@@ -96,7 +114,17 @@ function spawnNear(players, oLat, oLon) {
       if (d <= AI_SPAWN_MAX) nearOk = true;
     }
     if (tooClose || !nearOk) continue;
-    return toLatLon(x, z, oLat, oLon);
+    let clash = false;
+    for (const ai of ais) {
+      if (!ai.alive) continue;
+      const ag2 = toGame(ai.lat, ai.lon, oLat, oLon);
+      if (dist(x, z, ag2.x, ag2.z) < AI_SEP) {
+        clash = true;
+        break;
+      }
+    }
+    if (clash) continue;
+    return ll;
   }
   return null;
 }
@@ -136,11 +164,45 @@ export function tickSharedWorld(doc, players, now = Date.now()) {
   w.ais = w.ais.filter((a) => {
     if (!a.alive) return true;
     const ag = toGame(a.lat, a.lon, oLat, oLon);
-    return pGame.some((p) => dist(ag.x, ag.z, p.x, p.z) <= AI_DESPAWN_R);
+    if (!pGame.some((p) => dist(ag.x, ag.z, p.x, p.z) <= AI_DESPAWN_R)) return false;
+    const elev = elevCached(a.lat, a.lon);
+    if (isWaterElev(elev)) return false;
+    return true;
   });
 
   // Sin cazadores lookalike: solo bichos.
   w.ais = w.ais.filter((a) => a.role !== "hunter");
+
+  // Cull apilados: si dos vivos están pegados, queda el de más HP.
+  {
+    const alive = w.ais.filter((a) => a.alive);
+    const drop = new Set();
+    for (let i = 0; i < alive.length; i++) {
+      if (drop.has(alive[i].id)) continue;
+      const ai = alive[i];
+      const ag = toGame(ai.lat, ai.lon, oLat, oLon);
+      for (let j = i + 1; j < alive.length; j++) {
+        const bj = alive[j];
+        if (drop.has(bj.id)) continue;
+        const bg = toGame(bj.lat, bj.lon, oLat, oLon);
+        if (dist(ag.x, ag.z, bg.x, bg.z) >= AI_SEP * 0.55) continue;
+        drop.add((ai.hp || 0) >= (bj.hp || 0) ? bj.id : ai.id);
+      }
+    }
+    if (drop.size) w.ais = w.ais.filter((a) => !drop.has(a.id));
+  }
+
+  // Prefetch elev cerca de jugadores + candidatos de spawn (async, cache).
+  const elevPts = players.map((p) => ({ lat: p.lat, lon: p.lon }));
+  for (const a of w.ais) elevPts.push({ lat: a.lat, lon: a.lon });
+  for (let i = 0; i < 6; i++) {
+    const a = players[Math.floor(Math.random() * players.length)];
+    const ag = toGame(a.lat, a.lon, oLat, oLon);
+    const ang = Math.random() * Math.PI * 2;
+    const r = AI_SPAWN_MIN + Math.random() * (AI_SPAWN_MAX - AI_SPAWN_MIN);
+    elevPts.push(toLatLon(ag.x + Math.cos(ang) * r, ag.z + Math.sin(ang) * r, oLat, oLon));
+  }
+  prefetchElev(elevPts);
 
   w.spawnTimer = (w.spawnTimer ?? 0) - dt;
   if (w.spawnTimer <= 0) {
@@ -148,9 +210,11 @@ export function tickSharedWorld(doc, players, now = Date.now()) {
     let bugs = w.ais.filter((a) => a.alive).length;
     let guard = 8;
     while (bugs < BUG_COUNT && guard-- > 0) {
-      const pos = spawnNear(players, oLat, oLon);
+      const pos = spawnNear(players, oLat, oLon, w.ais);
       if (!pos) break;
-      w.ais.push(makeAi(pos.lat, pos.lon, "bug"));
+      const elev = elevCached(pos.lat, pos.lon);
+      const biome = typeof elev === "number" ? classifyBiome(elev, pos.lat) : "plains";
+      w.ais.push(makeAi(pos.lat, pos.lon, "bug", biome));
       bugs++;
     }
   }
@@ -252,6 +316,42 @@ export function tickSharedWorld(doc, players, now = Date.now()) {
         }
         ai.attackCooldown = hunter ? 0.85 : 1.05;
         ai.attackSwing = 0.28;
+      }
+    }
+  }
+
+  // Colisión blanda entre bichos.
+  {
+    const R = 1.55;
+    const alive = w.ais.filter((a) => a.alive && a.role !== "hunter");
+    for (let i = 0; i < alive.length; i++) {
+      const a = alive[i];
+      const ag = toGame(a.lat, a.lon, oLat, oLon);
+      for (let j = i + 1; j < alive.length; j++) {
+        const b = alive[j];
+        const bg = toGame(b.lat, b.lon, oLat, oLon);
+        let dx = ag.x - bg.x;
+        let dz = ag.z - bg.z;
+        let d = Math.hypot(dx, dz);
+        if (d >= R * 2) continue;
+        if (d < 1e-4) {
+          dx = 1;
+          dz = 0;
+          d = 1;
+        }
+        const push = ((R * 2 - d) * 0.5) * Math.min(1, dt * 8);
+        const nx = dx / d;
+        const nz = dz / d;
+        ag.x += nx * push;
+        ag.z += nz * push;
+        bg.x -= nx * push;
+        bg.z -= nz * push;
+        const al = toLatLon(ag.x, ag.z, oLat, oLon);
+        const bl = toLatLon(bg.x, bg.z, oLat, oLon);
+        a.lat = al.lat;
+        a.lon = al.lon;
+        b.lat = bl.lat;
+        b.lon = bl.lon;
       }
     }
   }

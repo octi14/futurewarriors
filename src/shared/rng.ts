@@ -75,6 +75,17 @@ export function pickRarity(r: () => number): Rarity {
   return "legendary";
 }
 
+/** Rareza con techo (llanuras / bichos débiles). */
+export function pickRarityCapped(r: () => number, max: Rarity): Rarity {
+  const got = pickRarity(r);
+  return rarityRank(got) <= rarityRank(max) ? got : max;
+}
+
+/** Empuja rareza hacia arriba (élites regionales). */
+export function pickRarityBoosted(r: () => number, boost = 0.22): Rarity {
+  return pickRarity(() => Math.min(0.999, r() + boost * r()));
+}
+
 /**
  * Escala de magnitud de stats/bonus por rareza (create*Item / rollElement).
  * vulgar 0.82 … mythic 4.2 — cuánto “pesa” cada bonus, no cuántos hay.

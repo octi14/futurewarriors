@@ -1,5 +1,5 @@
 /** Escala horizontal 1:4 respecto de la Tierra (PLAN) - 1:10 para el terreno real. */
-export const WORLD_SCALE = 1 / 10;
+export const WORLD_SCALE = 1 / 8;
 /** Relieve visual (metros reales → altura de juego). Ligera exageración para legibilidad. */
 const VERT = WORLD_SCALE * 1;
 const M_PER_DEG = 111_320;
@@ -24,6 +24,25 @@ export function getOrigin(): { lat: number; lon: number } {
 export function setOrigin(lat: number, lon: number): void {
   originLat = lat;
   originLon = lon;
+}
+
+/** Recentrar el origen geo en (lat,lon). Obligatorio tras viajes largos: coords enormes → texturas/mesh rotas (float32). */
+export function rebaseOrigin(lat: number, lon: number): void {
+  originLat = lat;
+  originLon = lon;
+  dirty = true;
+  waterKey = "";
+  waterBusy = false;
+  waterReady = false;
+  waterFailUntil = 0;
+  waterCx = 1e15;
+  waterCz = 1e15;
+  segs.length = 0;
+  rings.length = 0;
+  segHash.clear();
+  cascades.length = 0;
+  caves.length = 0;
+  rebuildHash();
 }
 
 export function terrainDirty(): boolean {
@@ -235,6 +254,11 @@ export function latLonToGame(lat: number, lon: number): { x: number; z: number }
 function elevAt(x: number, z: number): number | null {
   const { lat, lon } = gameToLatLon(x, z);
   return sampleTileFallback(lon, lat);
+}
+
+/** True si ya hay DEM cargado en ese punto (no inventar tierra/agua). */
+export function terrainSampleReady(x: number, z: number): boolean {
+  return elevAt(x, z) != null;
 }
 
 type Seg = { ax: number; az: number; bx: number; bz: number; hw: number; fx: number; fz: number };

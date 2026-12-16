@@ -1,3 +1,4 @@
+import type { BugBiome } from "../shared/biome";
 import { createRandomLootItem } from "../shared/gear";
 import { gameToLatLon, latLonToGame } from "../shared/worldTerrain";
 import type { NetAi, NetLoot } from "../shared/api";
@@ -6,9 +7,17 @@ import type { Actor, ItemInstance, LootDrop, Vec2 } from "../shared/types";
 import type { WorldState } from "./world";
 import { createNetSmooth, pushNetSample, tickNetSmooth, type NetSmoothState } from "./netSmooth";
 
+function netBiome(n: NetAi): BugBiome {
+  const b = n.biome;
+  if (b === "mountain" || b === "forest" || b === "desert" || b === "plains") return b;
+  return "plains";
+}
+
 const AI_CORPSE_TIME = 3.2;
 
 const aiSmooth = new Map<string, NetSmoothState>();
+/** Kill optimista: no dejar que el snapshot revive al bicho antes de que el server confirme. */
+const pendingKillUntil = new Map<string, number>();
 const hitQ: {
   aiId: string;
   damage: number;
@@ -37,15 +46,17 @@ export function queueAiHit(
   knock: Vec2,
   stun: number,
   willKill: boolean,
+  biome: BugBiome = "plains",
 ): void {
   if (!enabled) return;
+  if (willKill) pendingKillUntil.set(aiId, performance.now() + 3200);
   hitQ.push({
     aiId,
     damage,
     knockX: knock.x,
     knockZ: knock.y,
     stun,
-    lootItem: willKill ? createRandomLootItem() : undefined,
+    lootItem: willKill ? createRandomLootItem({ biome }) : undefined,
   });
 }
 
@@ -79,6 +90,7 @@ function actorFromNet(n: NetAi, pos: Vec2): Actor {
     id: n.id,
     kind: "ai",
     role: n.role === "hunter" ? "hunter" : "bug",
+    biome: netBiome(n),
     pos: { x: pos.x, y: pos.y },
     hp: n.hp,
     maxHp: n.maxHp || n.hp,
@@ -137,22 +149,38 @@ export function applyNetSnapshot(world: WorldState, ais: NetAi[], loot: NetLoot[
       local = actorFromNet(n, { x: sm.x, y: sm.z });
       world.ais.push(local);
     }
-    local.hp = n.hp;
     local.maxHp = n.maxHp || n.hp;
-    local.alive = !!n.alive;
-    local.deathTimer = n.alive ? 0 : n.deathTimer || 0;
-    local.moving = !!n.moving;
-    local.running = !!n.running;
     local.attackSwing = n.attackSwing || 0;
     local.attackCooldown = n.attackCooldown || 0;
     local.hurtTimer = Math.max(local.hurtTimer, n.hurtTimer || 0);
     local.stunTimer = n.stunTimer || 0;
     local.speed = n.speed || local.speed;
     local.role = n.role === "hunter" ? "hunter" : "bug";
+    local.biome = netBiome(n);
+
+    const killUntil = pendingKillUntil.get(n.id) ?? 0;
+    if (killUntil > now && n.alive) {
+      // Snapshot atrasado: mantener cadáver local hasta confirmación.
+      local.alive = false;
+      local.hp = 0;
+      local.moving = false;
+      local.running = false;
+      if (local.deathTimer <= 0) local.deathTimer = AI_CORPSE_TIME;
+    } else {
+      if (!n.alive || killUntil) pendingKillUntil.delete(n.id);
+      local.hp = n.hp;
+      local.alive = !!n.alive;
+      local.deathTimer = n.alive ? 0 : n.deathTimer || AI_CORPSE_TIME;
+      local.moving = !!n.moving;
+      local.running = !!n.running;
+    }
   }
-  world.ais = world.ais.filter((a) => seen.has(a.id));
+  world.ais = world.ais.filter((a) => seen.has(a.id) || (pendingKillUntil.has(a.id) && !a.alive));
   for (const id of [...aiSmooth.keys()]) {
-    if (!seen.has(id)) aiSmooth.delete(id);
+    if (!seen.has(id) && !pendingKillUntil.has(id)) aiSmooth.delete(id);
+  }
+  for (const [id, t] of [...pendingKillUntil]) {
+    if (t <= now) pendingKillUntil.delete(id);
   }
 
   world.loot = loot
@@ -190,15 +218,22 @@ export function smoothNetAis(world: WorldState, dt: number): void {
   if (!enabled) return;
   const now = performance.now();
   for (const ai of world.ais) {
+    if (!ai.alive && ai.deathTimer > 0) {
+      ai.deathTimer = Math.max(0, ai.deathTimer - dt);
+    }
     const sm = aiSmooth.get(ai.id);
     if (!sm) continue;
+    if (!ai.alive) continue;
     const { moving, running } = tickNetSmooth(sm, now, dt);
     ai.pos.x = sm.x;
     ai.pos.y = sm.z;
     ai.facing = sm.yaw - Math.PI;
-    ai.moving = moving && ai.alive;
-    ai.running = running && ai.alive;
+    ai.moving = moving;
+    ai.running = running;
     ai.walkPhase = sm.walkPhase;
     if (ai.attackSwing > 0) ai.attackSwing = Math.max(0, ai.attackSwing - dt);
+  }
+  if (world.ais.some((a) => !a.alive && a.deathTimer <= 0)) {
+    world.ais = world.ais.filter((a) => a.alive || a.deathTimer > 0);
   }
 }

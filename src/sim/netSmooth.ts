@@ -1,9 +1,10 @@
 /** Interpolación/extrapolación de entidades de red (peers + IA). */
 
-export const NET_RENDER_DELAY_MS = 140;
-export const NET_EXTRAP_MAX = 0.32;
-const MAX_SPEED = 7.2;
-const SNAP_DIST = 22;
+/** ~1 intervalo de poll; más bajo = menos lag percibido, más jitter. */
+export const NET_RENDER_DELAY_MS = 95;
+export const NET_EXTRAP_MAX = 0.42;
+const MAX_SPEED = 8.2;
+const SNAP_DIST = 28;
 
 export type NetSample = {
   t: number;
@@ -31,6 +32,14 @@ export function createNetSmooth(x: number, z: number, yaw: number): NetSmoothSta
 export function pushNetSample(st: NetSmoothState, s: NetSample): void {
   const last = st.samples[st.samples.length - 1];
   if (last) {
+    // Mismo snapshot repetido (poll solapado): solo refrescar timestamp.
+    if (s.t - last.t < 45 && Math.hypot(s.x - last.x, s.z - last.z) < 0.04) {
+      last.t = s.t;
+      last.moving = s.moving;
+      last.running = s.running;
+      last.yaw = s.yaw;
+      return;
+    }
     const jump = Math.hypot(s.x - last.x, s.z - last.z);
     if (jump > SNAP_DIST) {
       st.samples.length = 0;
@@ -119,10 +128,12 @@ export function tickNetSmooth(
     running = s < 0.5 ? a.running : b.running;
   }
 
-  const chase = 1 - Math.exp(-16 * dt);
+  const jump = Math.hypot(tx - st.x, tz - st.z);
+  // Snap suave si el snapshot está lejos (teleport / rebase); si no, chase rápido.
+  const chase = jump > 14 ? 1 : 1 - Math.exp(-18 * dt);
   st.x += (tx - st.x) * chase;
   st.z += (tz - st.z) * chase;
-  st.yaw = lerpAngle(st.yaw, tyaw, 1 - Math.exp(-11 * dt));
+  st.yaw = lerpAngle(st.yaw, tyaw, 1 - Math.exp(-13 * dt));
 
   const spd = Math.hypot(st.vx, st.vz);
   if (spd > 0.5) moving = true;

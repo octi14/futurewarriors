@@ -37,7 +37,9 @@ export type UrbanBuilding = {
 export type UrbanRoad = {
   pts: { x: number; z: number }[];
   width: number;
-  kind: "motorway" | "trunk" | "primary" | "secondary";
+  kind: "motorway" | "trunk" | "primary";
+  /** Puente / viaducto OSM (elevado sobre terreno/agua). */
+  bridge?: boolean;
 };
 
 type Chunk = {
@@ -66,6 +68,18 @@ export function urbanEpochId(): number {
   return urbanEpoch;
 }
 
+/** Tras rebase de origen: invalidar carreteras OSM en coords viejas. */
+export function clearOsmUrban(): void {
+  cache.clear();
+  active = null;
+  busy = false;
+  pendingKey = "";
+  failUntil = 0;
+  segs.length = 0;
+  segHash.clear();
+  urbanEpoch++;
+}
+
 function hash01(a: number, b: number): number {
   const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453;
   return s - Math.floor(s);
@@ -74,19 +88,24 @@ function hash01(a: number, b: number): number {
 function roadKind(hw: string): UrbanRoad["kind"] | null {
   if (hw === "motorway" || hw === "motorway_link") return "motorway";
   if (hw === "trunk" || hw === "trunk_link") return "trunk";
+  // Rutas nacionales / principales (no calles locales).
   if (hw === "primary" || hw === "primary_link") return "primary";
-  // Rutas interurbanas (no calles/avenidas locales).
-  if (hw === "secondary" || hw === "secondary_link") return "secondary";
   return null;
 }
 
+function isBridgeTag(tags: Record<string, string>): boolean {
+  const b = tags.bridge;
+  if (!b || b === "no") return false;
+  return true;
+}
+
 function widthFor(kind: UrbanRoad["kind"]): number {
-  const realM = kind === "motorway" ? 24 : kind === "trunk" ? 16 : kind === "primary" ? 12 : 9;
-  return Math.max(4.2, realM * WORLD_SCALE * ROAD_VIS);
+  const realM = kind === "motorway" ? 26 : kind === "trunk" ? 18 : 13;
+  return Math.max(4.8, realM * WORLD_SCALE * ROAD_VIS);
 }
 
 /** Densifica la polilínea para drapear bien al DEM. */
-function densify(pts: { x: number; z: number }[], step = 2.4): { x: number; z: number }[] {
+function densify(pts: { x: number; z: number }[], step = 1.35): { x: number; z: number }[] {
   if (pts.length < 2) return pts;
   const out: { x: number; z: number }[] = [pts[0]!];
   for (let i = 1; i < pts.length; i++) {
@@ -102,17 +121,21 @@ function densify(pts: { x: number; z: number }[], step = 2.4): { x: number; z: n
   return out;
 }
 
-function roadFromWay(g: { lat: number; lon: number }[], kind: UrbanRoad["kind"]): UrbanRoad | null {
+function roadFromWay(
+  g: { lat: number; lon: number }[],
+  kind: UrbanRoad["kind"],
+  bridge = false,
+): UrbanRoad | null {
   if (g.length < 2) return null;
   const raw: { x: number; z: number }[] = [];
   for (const p of g) {
     const q = latLonToGame(p.lat, p.lon);
     const last = raw[raw.length - 1];
-    if (last && Math.hypot(q.x - last.x, q.z - last.z) < 0.4) continue;
+    if (last && Math.hypot(q.x - last.x, q.z - last.z) < 0.35) continue;
     raw.push(q);
   }
   if (raw.length < 2) return null;
-  return { pts: densify(raw), width: widthFor(kind), kind };
+  return { pts: densify(raw, bridge ? 1.0 : 1.35), width: widthFor(kind), kind, bridge };
 }
 
 function rebuildSegs(roads: UrbanRoad[]): void {
@@ -155,7 +178,7 @@ function parseElements(
     if (!g || g.length < 2) continue;
     const kind = tags.highway ? roadKind(tags.highway) : null;
     if (!kind) continue;
-    const road = roadFromWay(g, kind);
+    const road = roadFromWay(g, kind, isBridgeTag(tags));
     if (!road) continue;
     const sig = `${road.kind}:${road.pts[0]!.x.toFixed(1)},${road.pts[0]!.z.toFixed(1)}:${road.pts.length}`;
     if (seen.has(sig)) continue;
@@ -332,8 +355,8 @@ export function ensureOsmUrban(px: number, pz: number): void {
   const w = Math.min(...pts.map((p) => p.lon));
   const e = Math.max(...pts.map((p) => p.lon));
   const bb = `${s},${w},${n},${e}`;
-  // Solo carreteras / rutas (sin residential, tertiary, living_street, etc.).
-  const q = `[out:json][timeout:15][maxsize:8000000];(way["highway"~"^(motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link)$"](${bb}););out geom qt;`;
+  // Solo autopistas y rutas (sin secondary/calles). Incluye puentes etiquetados.
+  const q = `[out:json][timeout:15][maxsize:8000000];(way["highway"~"^(motorway|motorway_link|trunk|trunk_link|primary|primary_link)$"](${bb}););out geom qt;`;
   void (async () => {
     try {
       // OSM map API primero (más fiable); Overpass en paralelo como boost.

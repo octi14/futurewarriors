@@ -5,6 +5,7 @@ import {
   handleLogin,
   handleMe,
   handlePeers,
+  handleRegister,
   handleSave,
   handleWorldDrop,
   handleWorldHit,
@@ -18,6 +19,7 @@ export function createApp() {
 
   app.get("/api/health", (req, res) => void handleHealth(req, res));
   app.post("/api/auth/login", (req, res) => void handleLogin(req, res));
+  app.post("/api/auth/register", (req, res) => void handleRegister(req, res));
   app.get("/api/player/me", (req, res) => void handleMe(req, res));
   app.post("/api/player/save", (req, res) => void handleSave(req, res));
   app.get("/api/players", (req, res) => void handlePeers(req, res));

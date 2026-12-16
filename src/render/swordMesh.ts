@@ -1,21 +1,18 @@
 import * as THREE from "three";
 import { rarityT } from "../shared/rng";
 import type { SwordParams } from "../shared/types";
-import { rarityGlowStrength } from "./itemMesh";
-
 function swordMetalColor(params: SwordParams): THREE.Color {
   const sat = params.metalSat ?? 0.08;
   const lit = params.metalLit ?? 0.48;
   const c = new THREE.Color().setHSL(params.metalHue, sat, lit);
-  const t = rarityT(params.rarity);
-  if (t >= 0.5) c.offsetHSL(0, 0.03 + t * 0.03, 0.02 + t * 0.03);
+  // Rareza no blanquea el acero; el glow lo aplica applyItemGlow.
   return c;
 }
 
 function makeSwordMetal(params: SwordParams, polish = 1): THREE.MeshStandardMaterial {
   const color = swordMetalColor(params);
   const rough = 0.4 - rarityT(params.rarity) * 0.3;
-  // Metales oscuros más mates; bronces un poco más brillantes
+  // Metales oscuros más mates; bronces un poco más brillantes. Glow = applyItemGlow.
   const lit = params.metalLit ?? 0.48;
   const sat = params.metalSat ?? 0.08;
   const dark = lit < 0.32;
@@ -24,21 +21,20 @@ function makeSwordMetal(params: SwordParams, polish = 1): THREE.MeshStandardMate
     metalness: dark ? 0.78 : sat > 0.25 ? 0.88 : 0.94,
     roughness: Math.max(0.08, (dark ? rough * 1.25 : rough) / polish),
     envMapIntensity: (dark ? 0.7 : 1.1) + polish * 0.25,
-    emissive: color.clone().multiplyScalar(0.02 + rarityGlowStrength(params.rarity) * 0.08),
-    emissiveIntensity: 0.35 + rarityGlowStrength(params.rarity) * 0.5,
+    emissive: new THREE.Color(0x000000),
+    emissiveIntensity: 0,
   });
 }
 
 function makeSwordEdge(params: SwordParams): THREE.MeshStandardMaterial {
-  const c = swordMetalColor(params).clone().offsetHSL(0, -0.02, 0.14);
-  const glow = rarityGlowStrength(params.rarity);
+  const c = swordMetalColor(params).clone().offsetHSL(0, -0.02, 0.1);
   return new THREE.MeshStandardMaterial({
     color: c,
     metalness: 1,
     roughness: 0.08,
     envMapIntensity: 1.35,
-    emissive: c.clone().multiplyScalar(0.05 + glow * 0.22),
-    emissiveIntensity: 0.35 + glow * 0.55,
+    emissive: new THREE.Color(0x000000),
+    emissiveIntensity: 0,
   });
 }
 

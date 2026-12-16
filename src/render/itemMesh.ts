@@ -8,6 +8,7 @@ import {
   gloveVisual,
   pantsVisual,
   shieldVisual,
+  SHIELD_VISUAL,
 } from "../shared/presets";
 import type {
   ArmorParams,
@@ -27,7 +28,7 @@ import type {
   SwordParams,
   ThrowParams,
 } from "../shared/types";
-import { rarityT } from "../shared/rng";
+import { rarityT, rngFromSeed } from "../shared/rng";
 import { buildSwordMesh } from "./swordMesh";
 
 const FIXED_CLUB_LEN: Record<string, number> = {
@@ -86,8 +87,81 @@ const FIXED_THROW_LEN: Record<string, number> = {
   frisbee: 0.24,
 };
 const FIXED_OTHER_LEN: Record<string, number> = { bow: 1.2, crossbow: 0.5 };
+/** Ancho de referencia del GLB Blender (mundo). */
+const FIXED_SHIELD_W: Record<ShieldParams["shape"], number> = {
+  round: 0.96,
+  heater: 0.42,
+  kite: 0.38,
+  buckler: 0.56,
+  targe: 0.8,
+  tower: 0.68,
+  pavise: 0.76,
+  lid: 1.0,
+  door: 0.56,
+  shutter: 0.64,
+  cymbal: 1.0,
+  viking: 0.96,
+  rotella: 0.88,
+  african: 0.52,
+  traffic: 0.72,
+  pizzaTray: 0.92,
+  manhole: 0.96,
+  toiletLid: 0.56,
+  pallet: 0.96,
+  realtySign: 1.1,
+  plowDisc: 1.05,
+  carHood: 1.04,
+  hockeyPad: 0.48,
+  turtleShell: 0.8,
+  cowRibs: 0.7,
+  solarPanel: 0.72,
+  subHatch: 0.86,
+  plasticTable: 0.96,
+  potLid: 0.72,
+};
+const FIXED_SHIELD_H: Record<ShieldParams["shape"], number> = {
+  round: 0.96,
+  heater: 0.55,
+  kite: 0.85,
+  buckler: 0.56,
+  targe: 0.8,
+  tower: 1.84,
+  pavise: 1.64,
+  lid: 1.0,
+  door: 1.44,
+  shutter: 1.56,
+  cymbal: 1.0,
+  viking: 0.96,
+  rotella: 0.88,
+  african: 1.2,
+  traffic: 0.72,
+  pizzaTray: 0.92,
+  manhole: 0.96,
+  toiletLid: 0.72,
+  pallet: 0.72,
+  realtySign: 0.72,
+  plowDisc: 0.95,
+  carHood: 0.9,
+  hockeyPad: 1.0,
+  turtleShell: 0.95,
+  cowRibs: 1.05,
+  solarPanel: 1.05,
+  subHatch: 0.86,
+  plasticTable: 0.72,
+  potLid: 0.72,
+};
 const fixedClubSrc = new Map<string, THREE.Group>();
+const fixedShieldSrc = new Map<string, THREE.Group>();
+const fixedBootSrc = new Map<string, THREE.Group>();
+const fixedHelmetSrc = new Map<string, THREE.Group>();
 const extraMaps = new Map<string, THREE.Texture>();
+const corrosionCache = new Map<number, THREE.CanvasTexture>();
+const HELMET_STYLES: HelmetParams["style"][] = [
+  "cap", "beret", "bandana", "beanie", "cowboy", "ushanka", "turban", "moto", "bike", "racing",
+  "construction", "riot", "pilot", "nasal", "full", "barbute", "sallet", "great", "horned", "kettle",
+  "morion", "bascinet", "coif", "crown", "bucket", "swat", "gasmask", "nasa", "f1", "earmuffs",
+  "ballcap", "diving", "football", "mask", "chef", "tophat", "mortar",
+];
 
 export async function preloadFixedWeapons(): Promise<void> {
   const loader = new GLTFLoader();
@@ -100,6 +174,43 @@ export async function preloadFixedWeapons(): Promise<void> {
         const root = new THREE.Group();
         root.add(gltf.scene);
         fixedClubSrc.set(sub, root);
+      } catch {
+        /* fallback procedural */
+      }
+    }),
+  );
+  const shieldFiles = [
+    ...(Object.keys(SHIELD_VISUAL) as ShieldParams["shape"][]),
+    "pavise1",
+    "pavise2",
+  ];
+  await Promise.all(
+    shieldFiles.map(async (shape) => {
+      try {
+        const gltf = await loader.loadAsync(`/models/gear/shields/${shape}.glb?v=10`);
+        const root = new THREE.Group();
+        root.add(gltf.scene);
+        fixedShieldSrc.set(shape, root);
+      } catch {
+        /* fallback procedural */
+      }
+    }),
+  );
+  try {
+    const gltf = await loader.loadAsync(`/models/gear/boots/sneaker.glb`);
+    const root = new THREE.Group();
+    root.add(gltf.scene);
+    fixedBootSrc.set("sneaker", root);
+  } catch {
+    /* fallback skinned / procedural */
+  }
+  await Promise.all(
+    HELMET_STYLES.map(async (style) => {
+      try {
+        const gltf = await loader.loadAsync(`/models/gear/helmets/${style}.glb`);
+        const root = new THREE.Group();
+        root.add(gltf.scene);
+        fixedHelmetSrc.set(style, root);
       } catch {
         /* fallback procedural */
       }
@@ -322,15 +433,13 @@ function attachMolotovFire(g: THREE.Group): void {
 
 export function metalColor(hue: number, rarity: Rarity): THREE.Color {
   const t = rarityT(rarity);
-  const sat = 0.08 + t * 0.48;
-  const lit = 0.5 + t * 0.28;
-  const base = new THREE.Color().setHSL(hue, sat, lit);
-  if (t >= 0.35) base.offsetHSL(0.03, 0.03 + t * 0.04, 0.02 + t * 0.04);
-  if (t >= 0.7) base.offsetHSL(-0.02, 0.04, 0.03);
-  return base;
+  // Rareza ≠ blanquear albedo: sat/lit estables; el brillo lo pone applyItemGlow.
+  const sat = 0.12 + t * 0.1;
+  const lit = 0.4 + t * 0.05;
+  return new THREE.Color().setHSL(hue, sat, lit);
 }
 
-/** Metal con filo/brillo: alta metalness, baja roughness, leve emisión. */
+/** Metal con filo/brillo: alta metalness, baja roughness. Glow = applyItemGlow. */
 export function makeMetalMat(
   hue: number,
   rarity: Rarity,
@@ -340,29 +449,26 @@ export function makeMetalMat(
   const t = rarityT(rarity);
   const rough = 0.3 - t * 0.22;
   const color = metalColor(hue, rarity);
-  const g = rarityGlowStrength(rarity);
-  const emissive = color.clone().multiplyScalar(0.03 + g * 0.1);
   return new THREE.MeshStandardMaterial({
     color,
     metalness: Math.min(1, 0.92 + polish * 0.06),
     roughness: Math.max(0.06, rough / polish),
     envMapIntensity: 1.05 + polish * 0.28,
-    emissive,
-    emissiveIntensity: 0.3 + g * 0.55,
+    emissive: new THREE.Color(0x000000),
+    emissiveIntensity: 0,
   });
 }
 
-/** Filo brillante: franja fina más clara sobre el metal. */
+/** Filo brillante: franja fina más clara sobre el metal. Glow = applyItemGlow. */
 export function makeEdgeMat(hue: number, rarity: Rarity): THREE.MeshStandardMaterial {
-  const c = metalColor(hue, rarity).clone().offsetHSL(0, -0.05, 0.18);
-  const glow = rarityGlowStrength(rarity);
+  const c = metalColor(hue, rarity).clone().offsetHSL(0, -0.05, 0.12);
   return new THREE.MeshStandardMaterial({
     color: c,
     metalness: 1,
     roughness: 0.06,
     envMapIntensity: 1.5,
-    emissive: c.clone().multiplyScalar(0.06 + glow * 0.22),
-    emissiveIntensity: 0.35 + glow * 0.55,
+    emissive: new THREE.Color(0x000000),
+    emissiveIntensity: 0,
   });
 }
 
@@ -397,41 +503,56 @@ export function itemRarity(item: ItemInstance): Rarity {
  */
 export function applyItemGlow(
   root: THREE.Object3D,
-  hue: number,
+  _hue: number,
   rarity: Rarity,
   opts?: { lights?: boolean; lockHue?: boolean },
 ): void {
   const strength = rarityGlowStrength(rarity);
-  const color = opts?.lockHue ? new THREE.Color(0xffaa66) : metalColor(hue, rarity);
+  if (strength < 0.08) return;
+  // Solo emissive/emissiveMap — nunca tocar mat.color. Texturas → emissiveMap.
+  let lightTint = new THREE.Color(0x886644);
+  let tintSet = false;
 
   root.traverse((o) => {
     if (!(o instanceof THREE.Mesh) && !(o instanceof THREE.SkinnedMesh)) return;
     if (/glass/i.test(o.name)) return;
     const mats = Array.isArray(o.material) ? o.material : [o.material];
     for (const mat of mats) {
-      if (!(mat instanceof THREE.MeshStandardMaterial)) continue;
-      if (opts?.lockHue) {
-        mat.emissive.setRGB(0.12, 0.04, 0.01).multiplyScalar(0.08 + strength * 0.25);
-        mat.emissiveIntensity = 0.22 + strength * 0.35;
-        continue;
-      }
+      if (!(mat instanceof THREE.MeshStandardMaterial) && !(mat instanceof THREE.MeshPhysicalMaterial)) continue;
       const metalish = mat.metalness > 0.25;
-      // Filo/metal un poco más; tela/cuero apenas tiñe — nunca exagerado
-      const glowAmt = metalish ? 0.06 + strength * 0.7 : 0.02 + strength * 0.42;
-      mat.emissive.copy(color).multiplyScalar(glowAmt);
-      mat.emissiveIntensity = 0.4 + strength * 1.35;
-      if (metalish) mat.envMapIntensity = Math.min(2.6, (mat.envMapIntensity || 1) + strength * 0.45);
+      const baseI = (metalish ? 0.12 : 0.08) + strength * (metalish ? 0.55 : 0.38);
+      const albedo = mat.map ?? mat.emissiveMap;
+      if (albedo) {
+        mat.emissiveMap = albedo;
+        // Multiplica el mapa; color de tint del material (suele ser blanco en painted).
+        mat.emissive.copy(mat.color);
+        const lum = 0.2126 * mat.color.r + 0.7152 * mat.color.g + 0.0722 * mat.color.b;
+        // color≈blanco + mapa: intensity moderada para no quemar el albedo.
+        mat.emissiveIntensity = baseI * (lum > 0.85 ? 0.7 : 0.9);
+        if (!tintSet && lum < 0.85) {
+          lightTint.copy(mat.color);
+          tintSet = true;
+        }
+      } else {
+        mat.emissiveMap = null;
+        mat.emissive.copy(mat.color);
+        const lum = 0.2126 * mat.color.r + 0.7152 * mat.color.g + 0.0722 * mat.color.b;
+        // Albedos claros: bajar intensity para no volverse blanco lavado.
+        const damp = lum <= 0.55 ? 1 : lum >= 0.92 ? 0.22 : 1 - (lum - 0.55) * 1.6;
+        mat.emissiveIntensity = baseI * Math.max(0.18, damp);
+        if (!tintSet && lum < 0.9) {
+          lightTint.copy(mat.color);
+          tintSet = true;
+        }
+      }
+      if (metalish) mat.envMapIntensity = Math.min(2.2, (mat.envMapIntensity || 1) + strength * 0.22);
+      mat.needsUpdate = true;
     }
   });
 
-  // Halo de luz real muy suave (ilumina el piso cerca), no esfera visible
   if (opts?.lights && strength >= 0.4) {
-    const light = new THREE.PointLight(
-      color,
-      0.18 + strength * 1.15,
-      1.3 + strength * 2.2,
-      2,
-    );
+    if (opts.lockHue) lightTint.setHex(0xffaa66);
+    const light = new THREE.PointLight(lightTint, 0.14 + strength * 0.9, 1.3 + strength * 2.2, 2);
     light.position.set(0, 0.06, 0);
     root.add(light);
   }
@@ -629,6 +750,16 @@ function makeSingleBoot(
 function buildBootsMesh(paramsIn: BootsParams): THREE.Group {
   const params = { ...paramsIn, style: bootVisual(paramsIn.style) };
   const g = new THREE.Group();
+  if (params.style === "sneaker") {
+    const L = cloneFixedSneaker(params, true);
+    const R = cloneFixedSneaker(params, false);
+    if (L && R) {
+      L.position.x = -0.12;
+      R.position.x = 0.12;
+      g.add(L, R);
+      return g;
+    }
+  }
   const leather = makeLeatherMat(params.leatherHue);
   const leatherDark = makeLeatherMat(params.leatherHue, true);
   const soleMat = new THREE.MeshStandardMaterial({
@@ -649,7 +780,70 @@ function buildBootsMesh(paramsIn: BootsParams): THREE.Group {
   return g;
 }
 
+/** Clona zapatilla GLB rígida (+Y caña, +Z puntera). Tint/cordones por seed. */
+export function cloneFixedSneaker(params: BootsParams, left: boolean): THREE.Group | null {
+  const src = fixedBootSrc.get("sneaker");
+  if (!src) return null;
+  const g = src.clone(true);
+  const r = rngFromSeed(params.seed ^ 0x5a17);
+  const hue = params.leatherHue;
+  const upperC = new THREE.Color().setHSL(hue, 0.55 + r() * 0.25, 0.28 + r() * 0.28);
+  const upperDarkC = upperC.clone().offsetHSL(0, 0.05, -0.12);
+  const midC = new THREE.Color().setHSL(r() * 0.08, 0.05, 0.78 + r() * 0.15);
+  const laceRoll = r();
+  const laceC =
+    laceRoll < 0.35
+      ? new THREE.Color(0xf2f2ef)
+      : laceRoll < 0.55
+        ? new THREE.Color(0x111111)
+        : laceRoll < 0.7
+          ? upperC.clone().offsetHSL(0.02, -0.1, 0.25)
+          : new THREE.Color().setHSL(r(), 0.65, 0.45);
+  const meshC = new THREE.Color().setHSL(hue, 0.12, 0.72 + r() * 0.15);
+  const outsoleC = new THREE.Color().setHSL(0.08, 0.05, 0.06 + r() * 0.08);
+  const upper = new THREE.MeshStandardMaterial({ color: upperC, roughness: 0.62, metalness: 0.02 });
+  const upperDark = new THREE.MeshStandardMaterial({ color: upperDarkC, roughness: 0.7, metalness: 0.02 });
+  const midsole = new THREE.MeshStandardMaterial({ color: midC, roughness: 0.55, metalness: 0.04 });
+  const outsole = new THREE.MeshStandardMaterial({ color: outsoleC, roughness: 0.92, metalness: 0.02 });
+  const lace = new THREE.MeshStandardMaterial({ color: laceC, roughness: 0.75, metalness: 0 });
+  const tongue = new THREE.MeshStandardMaterial({
+    color: upperC.clone().offsetHSL(0, -0.05, -0.05),
+    roughness: 0.68,
+    metalness: 0.02,
+  });
+  const meshFab = new THREE.MeshStandardMaterial({ color: meshC, roughness: 0.8, metalness: 0.01 });
+  const eyelet = new THREE.MeshStandardMaterial({ color: 0xc0c0c4, metalness: 0.85, roughness: 0.28 });
+
+  g.traverse((o) => {
+    if (!(o instanceof THREE.Mesh) || !o.material) return;
+    o.castShadow = true;
+    const n = o.name;
+    const matName = (Array.isArray(o.material) ? o.material[0]?.name : o.material.name)?.toLowerCase() ?? "";
+    if (/lace/i.test(n) || /lace/.test(matName)) o.material = lace;
+    else if (/eyelet/i.test(n) || /eyelet/.test(matName)) o.material = eyelet;
+    else if (/outsole|tread/i.test(n) || /outsole/.test(matName)) o.material = outsole;
+    else if (/midsole|foxing|swoosh/i.test(n) || /midsole/.test(matName)) o.material = midsole;
+    else if (/mesh/i.test(n) || /mesh/.test(matName)) o.material = meshFab;
+    else if (/tongue/i.test(n) || /tongue/.test(matName)) o.material = tongue;
+    else if (/heel|collar|upperdark/i.test(n) || /upperdark/.test(matName)) o.material = upperDark;
+    else o.material = upper;
+  });
+
+  // bootGrip ya escala ~1.3; mesh ~0.28 largo
+  g.scale.setScalar(0.95 + params.sole * 0.4);
+  if (!left) g.scale.x *= -1;
+  applyItemGlow(g, hue, params.rarity);
+  return g;
+}
+
 export function buildWornBootMesh(params: BootsParams): THREE.Group {
+  if (bootVisual(params.style) === "sneaker") {
+    const baked = cloneFixedSneaker(params, true);
+    if (baked) {
+      baked.scale.multiplyScalar(1.15);
+      return baked;
+    }
+  }
   const leather = makeLeatherMat(params.leatherHue);
   const leatherDark = makeLeatherMat(params.leatherHue, true);
   const soleMat = new THREE.MeshStandardMaterial({
@@ -1049,8 +1243,935 @@ export function buildWornBeltMesh(params: BeltParams): THREE.Group {
   return g;
 }
 
+/** UV planar en el plano de mayor área (post export_yup la cara suele ser XZ). */
+function ensurePlanarUV(geo: THREE.BufferGeometry, force = false, flipU = false): void {
+  if (!force && geo.getAttribute("uv")) return;
+  const pos = geo.getAttribute("position");
+  if (!pos) return;
+  let minX = Infinity,
+    minY = Infinity,
+    minZ = Infinity,
+    maxX = -Infinity,
+    maxY = -Infinity,
+    maxZ = -Infinity;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    minX = Math.min(minX, x);
+    maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y);
+    maxY = Math.max(maxY, y);
+    minZ = Math.min(minZ, z);
+    maxZ = Math.max(maxZ, z);
+  }
+  const sx = maxX - minX;
+  const sy = maxY - minY;
+  const sz = maxZ - minZ;
+  type Axis = "x" | "y" | "z";
+  const extents: { a: Axis; s: number }[] = [
+    { a: "x", s: sx },
+    { a: "y", s: sy },
+    { a: "z", s: sz },
+  ];
+  extents.sort((a, b) => b.s - a.s);
+  const uAxis = extents[0]!.a;
+  const vAxis = extents[1]!.a;
+  const get = (i: number, ax: Axis) => (ax === "x" ? pos.getX(i) : ax === "y" ? pos.getY(i) : pos.getZ(i));
+  const minU = uAxis === "x" ? minX : uAxis === "y" ? minY : minZ;
+  const maxU = uAxis === "x" ? maxX : uAxis === "y" ? maxY : maxZ;
+  const minV = vAxis === "x" ? minX : vAxis === "y" ? minY : minZ;
+  const maxV = vAxis === "x" ? maxX : vAxis === "y" ? maxY : maxZ;
+  const du = Math.max(1e-5, maxU - minU);
+  const dv = Math.max(1e-5, maxV - minV);
+  const uv = new Float32Array(pos.count * 2);
+  for (let i = 0; i < pos.count; i++) {
+    let u = (get(i, uAxis) - minU) / du;
+    if (flipU) u = 1 - u;
+    uv[i * 2] = u;
+    uv[i * 2 + 1] = (get(i, vAxis) - minV) / dv;
+  }
+  geo.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+}
+
+/** Heraldica pavés: ~8 estilos inspirados en refs, por seed. */
+function paviseHeraldryMap(seed: number): THREE.CanvasTexture {
+  const r = rngFromSeed(seed ^ 0x9a7e51);
+  const style = Math.floor(r() * 8);
+  const c = document.createElement("canvas");
+  c.width = c.height = 256;
+  const ctx = c.getContext("2d")!;
+  const fill = (hex: string) => {
+    ctx.fillStyle = hex;
+    ctx.fillRect(0, 0, 256, 256);
+  };
+  const palettes = [
+    ["#3a4a3e", "#8a9a7a", "#c9b896", "#2a2a2a"],
+    ["#5c3a1e", "#d4b06a", "#1a1a1a", "#8b6914"],
+    ["#5a5a58", "#e07020", "#d8d0c0", "#222"],
+    ["#1e4a2e", "#c9a84a", "#0e2a18", "#eee8d0"],
+    ["#e8e0d0", "#1a1a1a", "#a01818", "#f0e8c8"],
+    ["#a01018", "#e8c840", "#f5ecd8", "#1a1a1a"],
+    ["#1a4a8a", "#c01828", "#e8d060", "#0a2a5a"],
+    ["#f2eee8", "#c01828", "#e8a020", "#1a1a1a"],
+  ] as const;
+  const [bg, a, b, ink] = palettes[style]!;
+  fill(bg);
+
+  if (style === 0 || style === 3) {
+    // filigrana / vides
+    ctx.strokeStyle = a;
+    ctx.lineWidth = 2;
+    for (let i = 0; i < 14; i++) {
+      const x = 20 + r() * 216;
+      const y = 20 + r() * 216;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      for (let k = 0; k < 5; k++) ctx.quadraticCurveTo(x + r() * 40 - 20, y + r() * 40 - 20, x + r() * 60 - 30, y + r() * 60 - 30);
+      ctx.stroke();
+    }
+    // crestas circulares
+    for (const [cx, cy] of [
+      [128, 70],
+      [70, 160],
+      [186, 160],
+    ] as const) {
+      ctx.fillStyle = b;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 28, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      ctx.fillStyle = a;
+      ctx.fillRect(cx - 10, cy - 14, 20, 28);
+    }
+  } else if (style === 1 || style === 2) {
+    // marco + figura caballero simplificada
+    ctx.fillStyle = a;
+    ctx.fillRect(16, 16, 224, 224);
+    ctx.fillStyle = bg;
+    ctx.fillRect(28, 28, 200, 200);
+    ctx.fillStyle = ink;
+    ctx.fillRect(100, 50, 56, 70); // torso
+    ctx.beginPath();
+    ctx.arc(128, 40, 22, 0, Math.PI * 2);
+    ctx.fill(); // head
+    ctx.fillRect(85, 120, 86, 90); // legs block
+    ctx.strokeStyle = b;
+    ctx.lineWidth = 8;
+    ctx.strokeRect(40, 40, 176, 176);
+  } else if (style === 4) {
+    // crema + marco negro + sol
+    ctx.fillStyle = ink;
+    ctx.fillRect(20, 20, 216, 216);
+    ctx.fillStyle = bg;
+    ctx.fillRect(36, 36, 184, 184);
+    ctx.fillStyle = a;
+    ctx.beginPath();
+    ctx.arc(128, 100, 36, 0, Math.PI * 2);
+    ctx.fill();
+    for (let i = 0; i < 12; i++) {
+      const ang = (i / 12) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.moveTo(128 + Math.cos(ang) * 40, 100 + Math.sin(ang) * 40);
+      ctx.lineTo(128 + Math.cos(ang) * 70, 100 + Math.sin(ang) * 70);
+      ctx.strokeStyle = a;
+      ctx.lineWidth = 4;
+      ctx.stroke();
+    }
+    ctx.fillStyle = a;
+    ctx.fillRect(90, 160, 76, 50);
+  } else if (style === 5) {
+    // san jorge: borde rojo, pilar amarillo, dragón blob
+    ctx.fillStyle = a;
+    ctx.fillRect(0, 0, 256, 28);
+    ctx.fillRect(0, 228, 256, 28);
+    ctx.fillRect(0, 0, 28, 256);
+    ctx.fillRect(228, 0, 28, 256);
+    ctx.fillStyle = b;
+    ctx.fillRect(110, 40, 36, 180);
+    ctx.fillStyle = ink;
+    ctx.beginPath();
+    ctx.ellipse(160, 150, 50, 28, -0.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = a;
+    ctx.fillRect(70, 60, 40, 55);
+  } else if (style === 6) {
+    // escamas azules + lanzas cruzadas
+    for (let y = 0; y < 256; y += 18) {
+      for (let x = 0; x < 256; x += 22) {
+        const ox = (y / 18) % 2 === 0 ? 0 : 11;
+        ctx.fillStyle = r() > 0.5 ? a : bg;
+        ctx.beginPath();
+        ctx.arc(x + ox, y, 10, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.strokeStyle = b;
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.moveTo(60, 200);
+    ctx.lineTo(196, 56);
+    ctx.moveTo(196, 200);
+    ctx.lineTo(60, 56);
+    ctx.stroke();
+    ctx.fillStyle = a;
+    ctx.fillRect(100, 100, 56, 56);
+  } else {
+    // chevron rojo/blanco + sol
+    ctx.fillStyle = a;
+    for (let i = 0; i < 6; i++) {
+      ctx.beginPath();
+      ctx.moveTo(128, 40 + i * 28);
+      ctx.lineTo(40, 100 + i * 28);
+      ctx.lineTo(216, 100 + i * 28);
+      ctx.closePath();
+      ctx.fillStyle = i % 2 === 0 ? a : bg;
+      ctx.fill();
+    }
+    ctx.fillStyle = b;
+    ctx.beginPath();
+    ctx.arc(128, 48, 24, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // desgaste bordes
+  for (let i = 0; i < 40; i++) {
+    ctx.fillStyle = `rgba(0,0,0,${0.05 + r() * 0.15})`;
+    ctx.fillRect(r() * 256, r() < 0.5 ? r() * 18 : 238 + r() * 18, 8 + r() * 30, 3 + r() * 8);
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/** Señal de tránsito seedeable: stop / curva / sinuoso / yield / ceda. */
+function trafficSignMap(seed: number): THREE.CanvasTexture {
+  const kind = seed % 5;
+  const c = document.createElement("canvas");
+  c.width = c.height = 512;
+  const ctx = c.getContext("2d")!;
+  const cx = 256;
+  const cy = 256;
+  // fondo opaco (UV malos no deben caer a alpha→negro)
+  if (kind === 0 || kind === 1) {
+    ctx.fillStyle = "#c41e1e";
+    ctx.fillRect(0, 0, 512, 512);
+    ctx.strokeStyle = "#fff";
+    ctx.lineWidth = 22;
+    ctx.beginPath();
+    for (let i = 0; i < 8; i++) {
+      const a = Math.PI / 8 + (i * Math.PI * 2) / 8;
+      const x = cx + Math.cos(a) * 230;
+      const y = cy + Math.sin(a) * 230;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+    ctx.stroke();
+    ctx.fillStyle = "#fff";
+    ctx.font = 'bold 100px "Arial Black", Arial, sans-serif';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("STOP", cx, cy + 6);
+  } else if (kind === 4) {
+    ctx.fillStyle = "#c41e1e";
+    ctx.fillRect(0, 0, 512, 512);
+    ctx.fillStyle = "#fff";
+    ctx.beginPath();
+    ctx.moveTo(cx, cy + 180);
+    ctx.lineTo(cx + 180, cy - 140);
+    ctx.lineTo(cx - 180, cy - 140);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = "#c41e1e";
+    ctx.font = 'bold 56px Arial, sans-serif';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("YIELD", cx, cy - 30);
+  } else {
+    ctx.fillStyle = "#f0c810";
+    ctx.fillRect(0, 0, 512, 512);
+    ctx.strokeStyle = "#1a1a1a";
+    ctx.lineWidth = 18;
+    ctx.strokeRect(28, 28, 456, 456);
+    ctx.lineWidth = 32;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    if (kind === 2) {
+      ctx.moveTo(cx - 100, cy + 110);
+      ctx.quadraticCurveTo(cx - 30, cy - 50, cx + 110, cy - 90);
+    } else {
+      ctx.moveTo(cx - 110, cy + 120);
+      ctx.bezierCurveTo(cx - 20, cy + 40, cx - 20, cy - 20, cx + 50, cy - 50);
+      ctx.bezierCurveTo(cx + 120, cy - 80, cx + 40, cy - 130, cx + 100, cy - 150);
+    }
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/** Cartel inmobiliaria estilo cartelero (VENDE / agente / tel / QR). */
+function realtySignMap(seed: number): THREE.CanvasTexture {
+  const r = rngFromSeed(seed ^ 0x5e11);
+  const heads = ["VENDE", "ALQUILA", "SE VENDE"] as const;
+  const names = ["MARCELO TRUJILLO", "ANA GÓMEZ", "LUIS PERALTA", "SOFIA RIVAS"] as const;
+  const brands = ["REMAX URBANA", "FUTURA HOME", "NIDO PROP.", "LOTE SUR"] as const;
+  const head = heads[Math.floor(r() * heads.length)]!;
+  const name = names[Math.floor(r() * names.length)]!;
+  const brand = brands[Math.floor(r() * brands.length)]!;
+  const phone = `11${String(40000000 + Math.floor(r() * 59999999)).slice(0, 8)}`;
+  const phone2 = String(40000000 + Math.floor(r() * 19999999)).slice(0, 8);
+  const c = document.createElement("canvas");
+  c.width = 768;
+  c.height = 512;
+  const ctx = c.getContext("2d")!;
+  // marco blanco
+  ctx.fillStyle = "#f4f4f4";
+  ctx.fillRect(0, 0, 768, 512);
+  // banda roja
+  ctx.fillStyle = "#8b1520";
+  ctx.fillRect(16, 16, 736, 110);
+  ctx.fillStyle = "#fff";
+  ctx.font = 'bold 78px Arial, "Helvetica Neue", sans-serif';
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(head, 384, 74);
+  // centro blanco
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(16, 126, 736, 250);
+  // logo globo (parodia, no marca real)
+  const lx = 110;
+  const ly = 230;
+  ctx.beginPath();
+  ctx.arc(lx, ly - 10, 48, 0, Math.PI * 2);
+  ctx.fillStyle = "#c41e2a";
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(lx - 18, ly + 30);
+  ctx.lineTo(lx, ly + 70);
+  ctx.lineTo(lx + 18, ly + 30);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(lx - 40, ly - 28, 80, 14);
+  ctx.fillStyle = "#1a3a7a";
+  ctx.fillRect(lx - 40, ly - 10, 80, 14);
+  // texto agente
+  ctx.fillStyle = "#111";
+  ctx.textAlign = "left";
+  ctx.font = 'bold 36px Arial, sans-serif';
+  ctx.fillText(name, 190, 200);
+  ctx.font = "28px Arial, sans-serif";
+  ctx.fillText(phone, 190, 250);
+  ctx.font = "16px Arial, sans-serif";
+  ctx.fillStyle = "#444";
+  ctx.fillText(`CPI ${1000 + Math.floor(r() * 8000)} / CMCPD ${100 + Math.floor(r() * 900)}`, 190, 290);
+  // banda azul
+  ctx.fillStyle = "#1a3a7a";
+  ctx.fillRect(16, 376, 736, 120);
+  // QR fake
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(36, 396, 80, 80);
+  ctx.fillStyle = "#111";
+  for (let i = 0; i < 8; i++) {
+    for (let j = 0; j < 8; j++) {
+      if (r() > 0.45) ctx.fillRect(40 + i * 9, 400 + j * 9, 8, 8);
+    }
+  }
+  ctx.fillStyle = "#fff";
+  ctx.font = 'bold 32px Arial, sans-serif';
+  ctx.textAlign = "left";
+  ctx.fillText(brand, 140, 440);
+  ctx.font = "26px Arial, sans-serif";
+  ctx.fillText(phone2, 520, 440);
+  ctx.font = "11px Arial, sans-serif";
+  ctx.fillText("Cada oficina es de propiedad y operación independiente", 140, 475);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/** Marca tipo Zildjian en el platillo (texto en arco + anillo). */
+function cymbalBrandMap(seed: number): THREE.CanvasTexture {
+  const r = rngFromSeed(seed ^ 0xc1b411);
+  const brands = ["ZILDWAN", "AVEDRIX", "SABION", "MEINAL", "PAISTEX"] as const;
+  const brand = brands[Math.floor(r() * brands.length)]!;
+  const sub = r() < 0.5 ? "GENUINE" : "HAND HAMMERED";
+  const c = document.createElement("canvas");
+  c.width = c.height = 512;
+  const ctx = c.getContext("2d")!;
+  // bronce base
+  const g = ctx.createRadialGradient(256, 256, 20, 256, 256, 250);
+  g.addColorStop(0, "#e8c868");
+  g.addColorStop(0.35, "#d4a84a");
+  g.addColorStop(0.75, "#b88830");
+  g.addColorStop(1, "#8a6420");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 512, 512);
+  // anillos concéntricos (lathe / hammer marks)
+  ctx.strokeStyle = "rgba(90,55,15,0.18)";
+  for (let i = 1; i < 14; i++) {
+    ctx.beginPath();
+    ctx.arc(256, 256, 30 + i * 16, 0, Math.PI * 2);
+    ctx.lineWidth = 1 + (i % 3 === 0 ? 1.5 : 0);
+    ctx.stroke();
+  }
+  // anillo trademark
+  ctx.strokeStyle = "rgba(40,25,8,0.55)";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(256, 256, 210, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(256, 256, 198, 0, Math.PI * 2);
+  ctx.stroke();
+
+  const drawArcText = (
+    text: string,
+    radius: number,
+    fontPx: number,
+    color: string,
+    weight = "bold",
+  ) => {
+    ctx.save();
+    ctx.fillStyle = color;
+    ctx.font = `${weight} ${fontPx}px "Palatino Linotype", Palatino, "Times New Roman", serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const chars = [...text];
+    const total = chars.reduce((a, ch) => a + ctx.measureText(ch).width, 0);
+    const pad = fontPx * 0.12;
+    const arc = (total + pad * (chars.length - 1)) / radius;
+    let ang = -Math.PI / 2 - arc / 2;
+    for (const ch of chars) {
+      const w = ctx.measureText(ch).width;
+      const mid = ang + (w / 2 + pad / 2) / radius;
+      ctx.save();
+      ctx.translate(256 + Math.cos(mid) * radius, 256 + Math.sin(mid) * radius);
+      ctx.rotate(mid + Math.PI / 2);
+      ctx.fillText(ch, 0, 0);
+      ctx.restore();
+      ang += (w + pad) / radius;
+    }
+    ctx.restore();
+  };
+
+  drawArcText(brand, 155, 52, "rgba(28,16,4,0.88)", "bold italic");
+  drawArcText(sub, 118, 18, "rgba(50,30,8,0.7)", "normal");
+  // leyenda inferior invertida en arco
+  ctx.save();
+  ctx.translate(256, 256);
+  ctx.rotate(Math.PI);
+  ctx.translate(-256, -256);
+  drawArcText("CYMBAL · ISTANBUL", 155, 16, "rgba(40,24,6,0.55)", "normal");
+  ctx.restore();
+
+  // bell center mark
+  ctx.fillStyle = "rgba(60,35,10,0.35)";
+  ctx.beginPath();
+  ctx.arc(256, 256, 22, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "rgba(30,18,4,0.6)";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function corrosionMap(seed: number): THREE.CanvasTexture {
+  const key = seed & 0xffff;
+  const hit = corrosionCache.get(key);
+  if (hit) return hit;
+  const r = rngFromSeed(seed ^ 0xc0ffee);
+  const c = document.createElement("canvas");
+  c.width = c.height = 128;
+  const ctx = c.getContext("2d")!;
+  const base = 180 + Math.floor(r() * 40);
+  ctx.fillStyle = `rgb(${base},${base + 4},${base + 8})`;
+  ctx.fillRect(0, 0, 128, 128);
+  const blotches = 18 + Math.floor(r() * 28);
+  for (let i = 0; i < blotches; i++) {
+    const x = r() * 128;
+    const y = r() * 128;
+    const rad = 4 + r() * 22;
+    const rust = r();
+    const g = ctx.createRadialGradient(x, y, 0, x, y, rad);
+    if (rust < 0.55) {
+      g.addColorStop(0, `rgba(${110 + r() * 50 | 0},${55 + r() * 35 | 0},${20 + r() * 20 | 0},${0.55 + r() * 0.4})`);
+      g.addColorStop(1, "rgba(80,40,15,0)");
+    } else if (rust < 0.82) {
+      g.addColorStop(0, `rgba(${40 + r() * 30 | 0},${42},${40},${0.35 + r() * 0.4})`);
+      g.addColorStop(1, "rgba(30,30,30,0)");
+    } else {
+      g.addColorStop(0, `rgba(${200},${205},${210},${0.25 + r() * 0.3})`);
+      g.addColorStop(1, "rgba(180,180,180,0)");
+    }
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(x, y, rad, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const scratches = 6 + Math.floor(r() * 10);
+  for (let i = 0; i < scratches; i++) {
+    ctx.strokeStyle = `rgba(${60 + r() * 40 | 0},${40},${20},${0.25 + r() * 0.35})`;
+    ctx.lineWidth = 0.6 + r() * 1.8;
+    ctx.beginPath();
+    ctx.moveTo(r() * 128, r() * 128);
+    ctx.lineTo(r() * 128, r() * 128);
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(1.4 + r() * 1.2, 1.4 + r() * 1.2);
+  tex.offset.set(r(), r());
+  tex.needsUpdate = true;
+  corrosionCache.set(key, tex);
+  return tex;
+}
+
+function cloneFixedShield(params: ShieldParams): THREE.Group | null {
+  const shape = shieldVisual(params.shape);
+  const paviseKey =
+    shape === "pavise" ? (["pavise", "pavise1", "pavise2"] as const)[params.seed % 3]! : shape;
+  const src = fixedShieldSrc.get(paviseKey) ?? fixedShieldSrc.get(shape);
+  if (!src) return null;
+  // GLB Blender+export_yup: cara mira +Y. Pasamos a +Z y acercamos el grip al origen.
+  const inner = src.clone(true);
+  inner.rotation.x = Math.PI / 2;
+  inner.position.z = 0.07;
+  const g = new THREE.Group();
+  g.add(inner);
+  const matKind = params.material ?? "reinforced";
+  const isMetalish =
+    matKind === "metal" ||
+    matKind === "steel" ||
+    matKind === "sheet" ||
+    matKind === "adamantium" ||
+    matKind === "obsidian";
+  const wantCorrosion = shape === "lid" || shape === "door" || matKind === "sheet";
+  const rust = wantCorrosion ? corrosionMap(params.seed) : null;
+  const lockTowerLook = shape === "tower";
+  const lockPaviseLook = shape === "pavise";
+  const pavisePaint = lockPaviseLook ? paviseHeraldryMap(params.seed) : null;
+  const cymbalBrand = shape === "cymbal" ? cymbalBrandMap(params.seed) : null;
+  const trafficPaint = shape === "traffic" ? trafficSignMap(params.seed) : null;
+  const realtyPaint = shape === "realtySign" ? realtySignMap(params.seed) : null;
+  const trafficKind = params.seed % 5; // 0-1 stop, 2 curve, 3 winding, 4 yield
+  const wood = lockTowerLook
+    ? new THREE.MeshStandardMaterial({ color: 0x6b3819, roughness: 0.82, metalness: 0 })
+    : makeWoodMat(params.metalHue, matKind === "wood" ? 0.32 : 0.26);
+  const woodDark = lockTowerLook
+    ? new THREE.MeshStandardMaterial({ color: 0x472010, roughness: 0.88, metalness: 0 })
+    : makeWoodMat(params.metalHue + 0.03, 0.22);
+  const metal = makeMetalMat(params.metalHue, params.rarity, {
+    polish: matKind === "metal" || matKind === "steel" || matKind === "adamantium" ? 1.05 : 0.9,
+  });
+  if (matKind === "obsidian") {
+    metal.color.setHex(0x5a3a7a);
+    metal.metalness = 0.25;
+    metal.roughness = 0.42;
+    metal.emissive = new THREE.Color(0x2a1048);
+    metal.emissiveIntensity = 0.45;
+  }
+  if (matKind === "adamantium") metal.color.setHSL(0.55, 0.15, 0.62);
+  const plastic = new THREE.MeshStandardMaterial({
+    color: new THREE.Color().setHSL(params.metalHue, 0.45, 0.45),
+    roughness: 0.55,
+    metalness: 0.05,
+  });
+  const sheet = makeMetalMat(params.metalHue, params.rarity, { polish: 0.75 });
+  sheet.roughness = 0.55;
+  if (shape === "lid" || shape === "door") sheet.color.setHex(0xc5c9ce);
+  if (shape === "cymbal") metal.color.setHex(0xd4af37);
+  const iron = lockTowerLook
+    ? new THREE.MeshStandardMaterial({ color: 0x525456, metalness: 0.72, roughness: 0.55, emissive: 0x000000, emissiveIntensity: 0 })
+    : null;
+  const ironDark = lockTowerLook
+    ? new THREE.MeshStandardMaterial({ color: 0x38383c, metalness: 0.78, roughness: 0.62, emissive: 0x000000, emissiveIntensity: 0 })
+    : null;
+  const brass = lockTowerLook
+    ? new THREE.MeshStandardMaterial({ color: 0xb88c38, metalness: 0.85, roughness: 0.35, emissive: 0x000000, emissiveIntensity: 0 })
+    : null;
+  const face =
+    lockTowerLook
+      ? wood
+      : matKind === "plastic"
+        ? plastic
+        : isMetalish
+          ? matKind === "sheet"
+            ? sheet
+            : metal
+          : wood;
+  // Escena preview oscura: bajar metalness para que la cara no se “coma” el fill
+  if (!lockTowerLook && face instanceof THREE.MeshStandardMaterial && isMetalish && matKind !== "obsidian") {
+    face.metalness = Math.min(face.metalness, 0.55);
+    face.color.offsetHSL(0, 0, 0.08);
+  }
+  if (rust && face instanceof THREE.MeshStandardMaterial) {
+    face.map = rust;
+    face.color.multiplyScalar(0.92);
+    face.roughness = Math.min(0.92, face.roughness + 0.18 + (params.seed % 7) * 0.02);
+    face.metalness = Math.max(0.2, face.metalness - 0.2);
+    face.needsUpdate = true;
+  }
+  const trim = makeEdgeMat(params.metalHue, params.rarity);
+  const leather = makeLeatherMat(params.metalHue + 0.02, true);
+  const darkMetal = metal.clone();
+  darkMetal.color.offsetHSL(0, -0.05, -0.18);
+  darkMetal.roughness = Math.min(0.85, darkMetal.roughness + 0.2);
+  if (rust) {
+    darkMetal.map = rust;
+    darkMetal.needsUpdate = true;
+  }
+
+  inner.traverse((o) => {
+    if (!(o instanceof THREE.Mesh) || !o.material) return;
+    o.castShadow = true;
+    o.receiveShadow = true;
+    if (o.material) {
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of mats) {
+        if (m && "side" in m) m.side = THREE.DoubleSide;
+      }
+    }
+    const n = o.name;
+    const matName =
+      (Array.isArray(o.material) ? o.material[0]?.name : o.material.name)?.toLowerCase() ?? "";
+    let chosen: THREE.Material;
+    if (lockTowerLook && iron && ironDark && brass) {
+      if (/plank/i.test(n)) {
+        const idx = parseInt(n.replace(/\D/g, ""), 10);
+        chosen = Number.isFinite(idx) && idx % 2 === 1 ? woodDark.clone() : wood.clone();
+      } else if (/^(face)$/i.test(n)) chosen = woodDark.clone();
+      else if (/brass|brv|bossrv|rimrv|crv/i.test(n) || /brass/.test(matName)) chosen = brass.clone();
+      else if (/bossring|corner|irondark/i.test(n) || /irondark/.test(matName)) chosen = ironDark.clone();
+      else if (/rim|boss|band|iron/i.test(n) || /iron|steel/.test(matName)) chosen = iron.clone();
+      else if (/grip|leather/i.test(n)) chosen = leather;
+      else chosen = wood.clone();
+    } else if (lockPaviseLook && pavisePaint) {
+      if (/emblem|panel|paint|ridge/i.test(n) || /paint/.test(matName)) {
+        ensurePlanarUV(o.geometry);
+        chosen = new THREE.MeshStandardMaterial({
+          map: pavisePaint,
+          color: 0xffffff,
+          roughness: 0.62,
+          metalness: 0.02,
+        });
+      } else if (/rim|band|notch|arch|cren|iron|topcap/i.test(n) || /iron|steel/.test(matName)) {
+        chosen = new THREE.MeshStandardMaterial({
+          color: 0x5a5a5e,
+          metalness: 0.7,
+          roughness: 0.5,
+          emissive: 0x000000,
+          emissiveIntensity: 0,
+        });
+      } else if (/grip|leather/i.test(n)) chosen = leather;
+      else chosen = wood.clone();
+    } else if (shape === "cymbal" && cymbalBrand) {
+      if (/dish|face|dome|panel/i.test(n) || /bronze/.test(matName)) {
+        ensurePlanarUV(o.geometry);
+        chosen = new THREE.MeshStandardMaterial({
+          map: cymbalBrand,
+          color: 0xffffff,
+          metalness: 0.72,
+          roughness: 0.32,
+          emissive: 0x000000,
+          emissiveIntensity: 0,
+        });
+      } else if (/bell|boss|knob/i.test(n) || /darkbronze|dark/.test(matName)) {
+        chosen = new THREE.MeshStandardMaterial({
+          color: 0x8a6428,
+          metalness: 0.8,
+          roughness: 0.38,
+          emissive: 0x000000,
+          emissiveIntensity: 0,
+        });
+      } else if (/grip|leather|rubber/i.test(n)) chosen = leather;
+      else {
+        ensurePlanarUV(o.geometry);
+        chosen = new THREE.MeshStandardMaterial({
+          map: cymbalBrand,
+          color: 0xffffff,
+          metalness: 0.7,
+          roughness: 0.35,
+        });
+      }
+    } else if (shape === "traffic" && trafficPaint) {
+      const isOct = /octagon/i.test(n);
+      const isDia = /diamond/i.test(n);
+      const isYld = /yield/i.test(n);
+      const show =
+        ((trafficKind === 0 || trafficKind === 1) && isOct) ||
+        ((trafficKind === 2 || trafficKind === 3) && isDia) ||
+        (trafficKind === 4 && isYld);
+      if (isOct || isDia || isYld) {
+        o.visible = show;
+        if (show) {
+          ensurePlanarUV(o.geometry, true, true);
+          chosen = new THREE.MeshStandardMaterial({
+            map: trafficPaint,
+            color: 0xffffff,
+            roughness: 0.48,
+            metalness: 0.05,
+          });
+        } else {
+          chosen = face;
+        }
+      } else if (/grip|back|sheet/i.test(n) || /sheet|steel/.test(matName)) {
+        chosen = new THREE.MeshStandardMaterial({ color: 0x6a6c70, metalness: 0.65, roughness: 0.4 });
+      } else if (/pole/i.test(n)) {
+        o.visible = false;
+        chosen = face;
+      } else chosen = face;
+    } else if (shape === "realtySign" && realtyPaint) {
+      if (/face|signboard/i.test(n) || /signboard/.test(matName)) {
+        ensurePlanarUV(o.geometry, true, true);
+        chosen = new THREE.MeshStandardMaterial({
+          map: realtyPaint,
+          color: 0xffffff,
+          roughness: 0.5,
+          metalness: 0.04,
+        });
+      } else if (/border|frame/i.test(n)) {
+        chosen = new THREE.MeshStandardMaterial({ color: 0xf2f2f2, roughness: 0.48, metalness: 0.08 });
+      } else if (/pole|post/i.test(n)) {
+        o.visible = false;
+        chosen = face;
+      } else if (/grip/i.test(n)) {
+        chosen = new THREE.MeshStandardMaterial({ color: 0x6a6c70, metalness: 0.55, roughness: 0.42 });
+      } else chosen = face;
+    } else if (shape === "viking") {
+      if (/boss|iron|rivet/i.test(n) || /iron/.test(matName)) chosen = metal.clone();
+      else if (/leather|rim|grip/i.test(n) || /leather/.test(matName)) chosen = leather;
+      else if (/paint|woodalt/i.test(n) || /woodalt/.test(matName)) {
+        chosen = new THREE.MeshStandardMaterial({
+          color: new THREE.Color().setHSL(0.02 + params.metalHue * 0.05, 0.65, 0.35),
+          roughness: 0.75,
+          metalness: 0,
+        });
+      } else chosen = wood.clone();
+    } else if (shape === "rotella") {
+      if (/brass|ray|rivet/i.test(n) || /brass/.test(matName)) {
+        chosen = new THREE.MeshStandardMaterial({ color: 0xc9a24a, metalness: 0.88, roughness: 0.32 });
+      } else if (/spike|face|steel|rim/i.test(n) || /steel|darksteel/.test(matName)) chosen = metal.clone();
+      else if (/grip/i.test(n)) chosen = leather;
+      else chosen = metal.clone();
+    } else if (shape === "african") {
+      if (/staff|wood|grip/i.test(n) || /wood/.test(matName)) chosen = wood.clone();
+      else if (/weave|leather/i.test(n) || /leather/.test(matName)) chosen = leather;
+      else if (/spot|hidedark/i.test(n) || /hidedark/.test(matName)) {
+        chosen = new THREE.MeshStandardMaterial({ color: 0x2a1e14, roughness: 0.88, metalness: 0 });
+      } else {
+        chosen = new THREE.MeshStandardMaterial({
+          color: new THREE.Color().setHSL(0.08 + params.metalHue * 0.04, 0.35, 0.38),
+          roughness: 0.85,
+          metalness: 0,
+        });
+      }
+    } else if (shape === "manhole" || shape === "plowDisc" || shape === "subHatch" || shape === "pizzaTray" || shape === "potLid") {
+      if (/glass|window/i.test(n) || /glass/.test(matName)) {
+        chosen = new THREE.MeshStandardMaterial({ color: 0x88aacc, metalness: 0.1, roughness: 0.15, transparent: true, opacity: 0.55 });
+      } else if (/handle/i.test(n) || /handle/.test(matName)) {
+        chosen = new THREE.MeshStandardMaterial({ color: 0x3a2e22, roughness: 0.75, metalness: 0.08 });
+      } else if (/knob|black|grip|rust|hub|brace/i.test(n) || /knob|rust/.test(matName)) {
+        chosen = darkMetal.clone();
+      } else if (/grease/i.test(n)) {
+        chosen = new THREE.MeshStandardMaterial({ color: 0x5a5850, metalness: 0.5, roughness: 0.55 });
+      } else {
+        chosen = sheet.clone();
+        if (shape === "manhole") chosen.color.setHex(0x2a2a2c);
+        if (shape === "plowDisc") chosen.color.setHex(0x7a7268);
+        if (shape === "pizzaTray" || shape === "potLid") chosen.color.setHex(0xc8cacd);
+        if (shape === "subHatch") chosen.color.setHex(0x5a5e64);
+      }
+    } else if (shape === "toiletLid" || shape === "plasticTable") {
+      if (/hinge|grip/i.test(n)) chosen = darkMetal.clone();
+      else chosen = new THREE.MeshStandardMaterial({ color: 0xeceae6, roughness: 0.55, metalness: 0.05 });
+    } else if (shape === "pallet") {
+      chosen = /stringer|bot|grip|wooddark/i.test(n) || /wooddark/.test(matName) ? woodDark.clone() : wood.clone();
+    } else if (shape === "carHood") {
+      if (/chrome|emblem/i.test(n) || /chrome/.test(matName)) {
+        chosen = new THREE.MeshStandardMaterial({ color: 0xd8dce0, metalness: 0.95, roughness: 0.2 });
+      } else if (/vent|trim|grip|black|lip|wiper|front/i.test(n) || /trim/.test(matName)) {
+        chosen = new THREE.MeshStandardMaterial({ color: 0x121214, roughness: 0.55, metalness: 0.2 });
+      } else {
+        // pinturas auto típicas (no HSL random raro)
+        const paints = [0x1a4a9a, 0xb01018, 0xd8dce0, 0x1a1a1c, 0xc4a010, 0x2a6a3a] as const;
+        const col = paints[params.seed % paints.length]!;
+        chosen = new THREE.MeshStandardMaterial({ color: col, metalness: 0.42, roughness: 0.32 });
+      }
+    } else if (shape === "hockeyPad") {
+      if (/logo|foamdark/i.test(n) || /foamdark/.test(matName)) {
+        chosen = new THREE.MeshStandardMaterial({ color: 0x1a1a1c, roughness: 0.7, metalness: 0.05 });
+      } else if (/cuff|leather|grip/i.test(n)) chosen = leather;
+      else {
+        chosen = new THREE.MeshStandardMaterial({
+          color: new THREE.Color().setHSL(params.metalHue, 0.7, 0.4),
+          roughness: 0.72,
+          metalness: 0.05,
+        });
+      }
+    } else if (shape === "turtleShell") {
+      if (/scute|edge|shelldark/i.test(n) || /shelldark|scute/.test(matName)) {
+        chosen = new THREE.MeshStandardMaterial({ color: 0x3a4a28, roughness: 0.6, metalness: 0.05 });
+      } else if (/grip/i.test(n)) chosen = leather;
+      else chosen = new THREE.MeshStandardMaterial({ color: 0x5a7a48, roughness: 0.55, metalness: 0.05 });
+    } else if (shape === "cowRibs") {
+      chosen = /sternum|bonedark|grip/i.test(n) || /bonedark/.test(matName)
+        ? new THREE.MeshStandardMaterial({ color: 0xb09870, roughness: 0.62, metalness: 0 })
+        : new THREE.MeshStandardMaterial({ color: 0xe0d0b0, roughness: 0.55, metalness: 0 });
+    } else if (shape === "solarPanel") {
+      if (/cell/i.test(n) || /cell/.test(matName)) {
+        chosen = new THREE.MeshStandardMaterial({ color: 0x142040, metalness: 0.35, roughness: 0.25 });
+      } else if (/glass|face/i.test(n) || /glass/.test(matName)) {
+        chosen = new THREE.MeshStandardMaterial({ color: 0x1a2848, metalness: 0.15, roughness: 0.18 });
+      } else {
+        chosen = new THREE.MeshStandardMaterial({ color: 0xb0b4b8, metalness: 0.7, roughness: 0.35 });
+      }
+    } else if (shape === "shutter") {
+      const alu = matKind === "sheet" || matKind === "metal" || matKind === "steel";
+      const rShut = rngFromSeed(params.seed ^ 0xb00);
+      const weathered = rShut() > 0.45;
+      if (/hinge|handle|hardware|pin|grip/i.test(n) || /hardware/.test(matName)) {
+        chosen = new THREE.MeshStandardMaterial({
+          color: 0x1a1a1c,
+          metalness: 0.65,
+          roughness: 0.42,
+          emissive: 0x000000,
+          emissiveIntensity: 0,
+        });
+      } else if (/slat/i.test(n) || /slat/.test(matName)) {
+        chosen = alu
+          ? new THREE.MeshStandardMaterial({
+              color: 0xf2f2f0,
+              metalness: 0.35,
+              roughness: 0.32,
+              emissive: 0x000000,
+              emissiveIntensity: 0,
+            })
+          : new THREE.MeshStandardMaterial({
+              color: weathered ? 0xe8e4dc : 0xc9a06a,
+              roughness: weathered ? 0.72 : 0.78,
+              metalness: 0.02,
+              emissive: 0x000000,
+              emissiveIntensity: 0,
+            });
+      } else if (/frame|midrail/i.test(n) || /frame/.test(matName)) {
+        chosen = alu
+          ? new THREE.MeshStandardMaterial({
+              color: 0xececea,
+              metalness: 0.4,
+              roughness: 0.28,
+              emissive: 0x000000,
+              emissiveIntensity: 0,
+            })
+          : new THREE.MeshStandardMaterial({
+              color: weathered ? 0xddd8ce : 0xb88955,
+              roughness: 0.75,
+              metalness: 0.02,
+              emissive: 0x000000,
+              emissiveIntensity: 0,
+            });
+      } else if (/wood|back/i.test(n) || /wood/.test(matName)) {
+        chosen = new THREE.MeshStandardMaterial({
+          color: 0xa87840,
+          roughness: 0.85,
+          metalness: 0,
+          emissive: 0x000000,
+          emissiveIntensity: 0,
+        });
+      } else chosen = leather;
+    } else if (/^(face|dome|panel|dish|outsole|upper)$/i.test(n)) {
+      chosen = face.clone();
+      if (rust && chosen instanceof THREE.MeshStandardMaterial && wantCorrosion) {
+        chosen.map = rust;
+        const rr = rngFromSeed(params.seed ^ n.length * 997);
+        chosen.color.offsetHSL(0, -0.02 - rr() * 0.06, -0.04 - rr() * 0.1);
+        chosen.roughness = Math.min(0.95, chosen.roughness + 0.1 + rr() * 0.2);
+        chosen.metalness = Math.max(0.25, chosen.metalness - rr() * 0.2);
+        chosen.needsUpdate = true;
+      }
+    } else if (/grip|leather|rubber/i.test(n) || /leather|rubber/.test(matName)) {
+      chosen = leather;
+    } else if (/paint|emblem/i.test(n) || /paint/.test(matName)) {
+      chosen = new THREE.MeshStandardMaterial({
+        color: new THREE.Color().setHSL(params.metalHue, 0.55, 0.35),
+        roughness: 0.65,
+        metalness: 0.05,
+      });
+    } else if (/rim|boss|spike|rivet|band|hinge|pin|steel|frame|vert|ridge|emboss|lip|handle|knob|cross|rv\d/i.test(n) || /steel|iron|bronze|dark|frame|rust/.test(matName)) {
+      chosen =
+        shape === "cymbal"
+          ? metal.clone()
+          : /pin|rust/.test(matName) || /pin/i.test(n)
+            ? darkMetal.clone()
+            : /boss|spike|rim|rivet|band|steel|rv/i.test(n) || /steel|bronze/.test(matName)
+              ? trim.clone()
+              : darkMetal.clone();
+      if (rust && chosen instanceof THREE.MeshStandardMaterial && (shape === "lid" || shape === "door")) {
+        chosen.map = rust;
+        chosen.roughness = Math.min(0.9, chosen.roughness + 0.12);
+        chosen.needsUpdate = true;
+      }
+    } else if (/plank|slat/i.test(n) || /darkwood/.test(matName)) {
+      chosen = woodDark.clone();
+    } else {
+      chosen = face.clone();
+      if (rust && chosen instanceof THREE.MeshStandardMaterial && wantCorrosion) {
+        chosen.map = rust;
+        chosen.needsUpdate = true;
+      }
+    }
+    if (chosen instanceof THREE.MeshStandardMaterial) chosen.side = THREE.DoubleSide;
+    o.material = chosen;
+  });
+
+  const sx = params.width / (FIXED_SHIELD_W[shape] || 1);
+  const sy = params.height / (FIXED_SHIELD_H[shape] || 1);
+  // Escudos redondos: escala uniforme; rectangulares: aniso leve.
+  if (
+    shape === "round" ||
+    shape === "buckler" ||
+    shape === "targe" ||
+    shape === "lid" ||
+    shape === "cymbal" ||
+    shape === "viking" ||
+    shape === "rotella" ||
+    shape === "pizzaTray" ||
+    shape === "manhole" ||
+    shape === "plowDisc" ||
+    shape === "subHatch" ||
+    shape === "potLid" ||
+    shape === "traffic"
+  ) {
+    g.scale.setScalar(sx);
+  } else {
+    g.scale.set(sx, sy, (sx + sy) * 0.5);
+  }
+  return g;
+}
+
 function buildShieldMesh(paramsIn: ShieldParams): THREE.Group {
   const params = { ...paramsIn, shape: shieldVisual(paramsIn.shape) };
+  const baked = cloneFixedShield(params);
+  if (baked) return baked;
+
   const g = new THREE.Group();
   const mat = params.material ?? "reinforced";
   const wood = makeWoodMat(params.metalHue, mat === "wood" ? 0.32 : 0.26);
@@ -1072,7 +2193,16 @@ function buildShieldMesh(paramsIn: ShieldParams): THREE.Group {
     mat === "plastic" ? plastic : isMetalish ? (mat === "sheet" ? sheet : metal) : wood;
   const sh = params.shape;
   if (sh === "lid" || sh === "door") face.color.setHex(0xc5c9ce);
-  if (sh === "cymbal") face.color.setHex(0xd4af37);
+  if (sh === "cymbal") {
+    const brand = cymbalBrandMap(params.seed);
+    if (face instanceof THREE.MeshStandardMaterial) {
+      face.map = brand;
+      face.color.setHex(0xffffff);
+      face.metalness = 0.72;
+      face.roughness = 0.32;
+      face.needsUpdate = true;
+    }
+  }
   let body: THREE.Mesh;
   if (sh === "cymbal") {
     body = new THREE.Mesh(new THREE.CylinderGeometry(params.width * 0.72, params.width * 0.72, 0.018, 24), face);
@@ -1094,13 +2224,11 @@ function buildShieldMesh(paramsIn: ShieldParams): THREE.Group {
       face,
     );
   } else {
-    // heater
     body = new THREE.Mesh(new THREE.BoxGeometry(params.width, params.height * 0.85, 0.06), face);
   }
   g.add(body);
 
   if (!isMetalish && mat !== "plastic") {
-    // Tablas / veta
     for (const ox of [-0.22, 0, 0.22]) {
       const plank = new THREE.Mesh(
         new THREE.BoxGeometry(0.018, params.height * (params.shape === "round" ? 0.7 : 0.75), 0.008),
@@ -1207,7 +2335,108 @@ function helmCloth(hue: number, lit = 0.32): THREE.MeshStandardMaterial {
   });
 }
 
+function cloneFixedHelmet(params: HelmetParams): THREE.Group | null {
+  const src = fixedHelmetSrc.get(params.style);
+  if (!src) return null;
+  const g = src.clone(true);
+  const material = params.material ?? "steel";
+  const cloth = helmCloth(params.metalHue);
+  const metal =
+    material === "leather"
+      ? makeLeatherMat(params.metalHue)
+      : material === "bronze"
+        ? (() => {
+            const m = makeMetalMat(0.08 + params.metalHue * 0.04, params.rarity, { polish: 0.95 });
+            m.color.setHSL(0.09, 0.55, 0.42);
+            return m;
+          })()
+        : material === "polycarb"
+          ? new THREE.MeshStandardMaterial({
+              color: new THREE.Color().setHSL(params.metalHue, 0.45, 0.22),
+              roughness: 0.28,
+              metalness: 0.12,
+              envMapIntensity: 1.1,
+            })
+          : material === "composite"
+            ? new THREE.MeshStandardMaterial({
+                color: 0x1a1c1e,
+                roughness: 0.62,
+                metalness: 0.18,
+              })
+            : makeMetalMat(params.metalHue, params.rarity);
+  if (params.style === "chef") {
+    metal.color.setHex(0xf4f0e6);
+    metal.metalness = 0;
+    metal.roughness = 0.82;
+  } else if (params.style === "tophat" || params.style === "mortar") {
+    metal.color.setHex(0x141414);
+    metal.metalness = 0.04;
+    metal.roughness = 0.75;
+  } else if (params.style === "diving") {
+    metal.color.setHex(0xb08d57);
+    metal.metalness = 0.9;
+    metal.roughness = 0.28;
+  } else if (params.style === "crown") {
+    metal.color.setHex(0xd4b24a);
+    metal.metalness = 1;
+    metal.roughness = 0.18;
+  } else if (params.style === "construction") {
+    metal.color.setHex(0xe6b31e);
+    metal.metalness = 0.08;
+    metal.roughness = 0.48;
+  }
+  const st = params.style;
+  const shell =
+    st === "beanie" ||
+    st === "beret" ||
+    st === "bandana" ||
+    st === "cap" ||
+    st === "ballcap" ||
+    st === "cowboy" ||
+    st === "ushanka" ||
+    st === "turban" ||
+    st === "mask" ||
+    st === "earmuffs" ||
+    st === "chef" ||
+    st === "tophat" ||
+    st === "mortar"
+      ? st === "chef" || st === "tophat" || st === "mortar"
+        ? metal
+        : cloth
+      : metal;
+  const glass = helmGlass();
+  const dark = shell.clone();
+  if (dark instanceof THREE.MeshStandardMaterial) dark.color.offsetHSL(0, 0, -0.12);
+  const accent = new THREE.MeshStandardMaterial({
+    color: new THREE.Color().setHSL(params.metalHue, 0.7, 0.4),
+    roughness: 0.45,
+    metalness: 0.1,
+  });
+
+  g.traverse((o) => {
+    if (!(o instanceof THREE.Mesh) || !o.material) return;
+    o.castShadow = true;
+    const n = o.name;
+    const matName = (Array.isArray(o.material) ? o.material[0]?.name : o.material.name)?.toLowerCase() ?? "";
+    if (/glass|visor|goggles|lens|window/i.test(n) || /glass/.test(matName)) o.material = glass;
+    else if (/accent|stripe|spoiler|logo|jewel|gem|ribbon|tassel/i.test(n) || /accent|jewel|gem/.test(matName))
+      o.material = /jewel|gem|tassel|gold/.test(matName) || /gem|jewel|crown|gold/i.test(n) ? metal.clone() : accent;
+    else if (/trim|dark|iron|bar|rail|cam|vent|bolt|slot|sight|breath|cross|handle|opening|chin|peak|band|stem|knot|strap|filter|facemask/i.test(n) || /trim|iron|dark/.test(matName))
+      o.material = dark;
+    else if (/fur|pom|cuff|flap|muff|ear|tail|coil|wrap/i.test(n) || /fur|wrap/.test(matName))
+      o.material = cloth.clone();
+    else o.material = shell.clone();
+  });
+
+  const scale = (0.14 + params.dome * 0.55) / 0.12;
+  g.scale.setScalar(scale);
+  return g;
+}
+
 function buildHelmetMesh(params: HelmetParams): THREE.Group {
+  const baked = cloneFixedHelmet(params);
+  if (baked) return baked;
+
   const g = new THREE.Group();
   const look = HELM_LOOK[params.style];
   const material = params.material ?? "steel";
@@ -2836,7 +4065,14 @@ export function buildItemMesh(
     lights: !!opts?.lights && !opts?.lite,
     lockHue:
       item.kind === "club" &&
-      (p.subtype === "guitar" || p.subtype === "extinguisher" || p.subtype === "pan" || p.subtype === "bottle" || p.subtype === "skateboard" || p.subtype === "torch" || p.subtype === "insecticide" || p.subtype === "gpu"),
+      (p.subtype === "guitar" ||
+        p.subtype === "extinguisher" ||
+        p.subtype === "pan" ||
+        p.subtype === "bottle" ||
+        p.subtype === "skateboard" ||
+        p.subtype === "torch" ||
+        p.subtype === "insecticide" ||
+        p.subtype === "gpu"),
   });
   return m;
 }

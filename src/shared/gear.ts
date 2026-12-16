@@ -1,6 +1,14 @@
 import { rollElement, withElementStats } from "./elements";
 import { stampItem } from "./affixes";
-import { fillRarityAdj, pickRarity, rarityMult, rngFromSeed } from "./rng";
+import {
+  fillRarityAdj,
+  pickRarityBoosted,
+  pickRarityCapped,
+  rarityMult,
+  rngFromSeed,
+} from "./rng";
+import type { BugBiome } from "./biome";
+import { biomeIsElite } from "./biome";
 import {
   ARMOR_RARITY,
   AXE_RARITY,
@@ -307,6 +315,23 @@ export function createShieldItem(seed: number, rarityIn?: Rarity): ItemInstance 
                   ? "obsidian"
                   : "adamantium";
   if (genre === "lid" || genre === "door" || genre === "cymbal") material = "sheet";
+  if (genre === "shutter") material = matRoll < 0.55 ? "wood" : "sheet";
+  if (
+    genre === "pizzaTray" ||
+    genre === "manhole" ||
+    genre === "plowDisc" ||
+    genre === "carHood" ||
+    genre === "subHatch" ||
+    genre === "potLid" ||
+    genre === "traffic" ||
+    genre === "rotella"
+  )
+    material = "sheet";
+  if (genre === "pallet" || genre === "viking") material = "wood";
+  if (genre === "african" || genre === "turtleShell" || genre === "cowRibs") material = "reinforced";
+  if (genre === "toiletLid" || genre === "plasticTable" || genre === "hockeyPad" || genre === "realtySign")
+    material = "plastic";
+  if (genre === "solarPanel") material = matRoll < 0.5 ? "sheet" : "plastic";
   const params: ShieldParams = {
     seed,
     shape: genre,
@@ -317,6 +342,30 @@ export function createShieldItem(seed: number, rarityIn?: Rarity): ItemInstance 
     metalHue: r(),
     rarity,
   };
+  // proporciones por forma (evitar escudos “cuadrados” genéricos)
+  if (genre === "african" || genre === "hockeyPad" || genre === "realtySign" || genre === "solarPanel") {
+    params.width = 0.38 + r() * 0.18;
+    params.height = 0.72 + r() * 0.35;
+  } else if (genre === "viking" || genre === "rotella" || genre === "pizzaTray" || genre === "manhole" || genre === "plowDisc" || genre === "potLid" || genre === "subHatch" || genre === "traffic") {
+    const d = 0.55 + r() * 0.35;
+    params.width = d;
+    params.height = d;
+  } else if (genre === "realtySign") {
+    params.width = 0.75 + r() * 0.2;
+    params.height = 0.48 + r() * 0.12;
+  } else if (genre === "pallet" || genre === "plasticTable" || genre === "carHood") {
+    params.width = 0.7 + r() * 0.25;
+    params.height = 0.55 + r() * 0.25;
+  } else if (genre === "toiletLid") {
+    params.width = 0.42 + r() * 0.12;
+    params.height = 0.55 + r() * 0.15;
+  } else if (genre === "turtleShell") {
+    params.width = 0.55 + r() * 0.2;
+    params.height = 0.65 + r() * 0.2;
+  } else if (genre === "cowRibs") {
+    params.width = 0.5 + r() * 0.2;
+    params.height = 0.7 + r() * 0.25;
+  }
   const m = rarityMult(rarity);
   const area = params.width * params.height;
   const matArmor =
@@ -340,8 +389,29 @@ export function createShieldItem(seed: number, rarityIn?: Rarity): ItemInstance 
     pavise: ["Pavés", "Escudo de asedio"],
     lid: ["Tapa de tacho", "Tapa de basura"],
     door: ["Puerta chica", "Puertita de metal"],
-    shutter: ["Postigo", "Postigo de madera"],
+    shutter:
+      material === "sheet" || material === "metal" || material === "steel"
+        ? ["Postigo de aluminio", "Postigo metálico"]
+        : ["Postigo de madera", "Postigo"],
     cymbal: ["Platillo"],
+    viking: ["Escudo vikingo", "Escudo nórdico"],
+    rotella: ["Rodela", "Rotella"],
+    african: ["Escudo africano", "Isihlangu", "Ihawu"],
+    traffic: ["Señal de tránsito", "Señal vial"],
+    pizzaTray: ["Bandeja de pizza", "Pizzera"],
+    manhole: ["Tapa de alcantarilla", "Tapa de registro"],
+    toiletLid: ["Tapa de inodoro"],
+    pallet: ["Pallet", "Tarima"],
+    realtySign: ["Cartel de inmobiliaria", "Cartel SE VENDE"],
+    plowDisc: ["Disco de arado"],
+    carHood: ["Capó de auto", "Capot"],
+    hockeyPad: ["Blocker de hockey", "Escudo de arquero"],
+    turtleShell: ["Caparazón de tortuga"],
+    cowRibs: ["Costillar de vaca", "Costillas"],
+    solarPanel: ["Panel solar"],
+    subHatch: ["Escotilla de submarino"],
+    plasticTable: ["Mesa de plástico", "Tabla de mesa"],
+    potLid: ["Tapa de cacerola", "Tapa de olla"],
   };
   const nouns =
     shapeNouns[genre] ??
@@ -1381,11 +1451,13 @@ function tryEasterEggLoot(): ItemInstance | null {
   return null;
 }
 
-export function createRandomLootItem(): ItemInstance {
+export function createRandomLootItem(opts?: { biome?: BugBiome }): ItemInstance {
   const egg = tryEasterEggLoot();
   if (egg) return egg;
   const seed = randomSwordSeed();
-  const rarity = pickRarity(rngFromSeed(seed));
+  const r = rngFromSeed(seed);
+  const elite = opts?.biome ? biomeIsElite(opts.biome) : false;
+  const rarity = elite ? pickRarityBoosted(r, 0.28) : pickRarityCapped(r, "uncommon");
   const options: { w: number; make: () => ItemInstance | null }[] = [];
   const add = (w: number, ok: boolean, make: () => ItemInstance | null) => {
     if (ok) options.push({ w, make });

@@ -156,7 +156,7 @@ export type BootsParams = {
 
 export type ShieldParams = {
   seed: number;
-  /** lid=tapa de cubo, door=puerta chica, shutter=postigo. */
+  /** lid=tapa, door=puerta, shutter=postigo; resto improvisados / históricos. */
   shape:
     | "round"
     | "heater"
@@ -168,7 +168,25 @@ export type ShieldParams = {
     | "lid"
     | "door"
     | "shutter"
-    | "cymbal";
+    | "cymbal"
+    | "viking"
+    | "rotella"
+    | "african"
+    | "traffic"
+    | "pizzaTray"
+    | "manhole"
+    | "toiletLid"
+    | "pallet"
+    | "realtySign"
+    | "plowDisc"
+    | "carHood"
+    | "hockeyPad"
+    | "turtleShell"
+    | "cowRibs"
+    | "solarPanel"
+    | "subHatch"
+    | "plasticTable"
+    | "potLid";
   /** sheet=chapa, steel/adamantium/obsidian=metales especiales. */
   material:
     | "wood"
@@ -486,6 +504,8 @@ export type Actor = {
   kind: "player" | "ai";
   /** Cazador (como el jugador) o bicho. */
   role?: "hunter" | "bug";
+  /** Bioma del bicho (loot / tint / stats). */
+  biome?: "plains" | "mountain" | "forest" | "desert";
   /** Segundos hasta elegir otra dirección de paseo. */
   wander?: number;
   pos: Vec2;

@@ -7,6 +7,10 @@ import {
   dropFromEquip,
   equipFromBag,
   moveBagItemTo,
+  callTaxi,
+  cancelTaxi,
+  acceptTravel,
+  backTravelConfirm,
   cancelTravelPick,
   confirmTravelDestination,
   isTravelLocked,
@@ -36,6 +40,7 @@ import {
   fetchPeers,
   getToken,
   login,
+  register,
   savePlayer,
   setToken,
   type PlayerInventorySave,
@@ -58,20 +63,41 @@ function waitLogin(): Promise<PlayerUser> {
     const errEl = document.getElementById("login-error")!;
     const userEl = document.getElementById("login-user") as HTMLInputElement;
     const passEl = document.getElementById("login-pass") as HTMLInputElement;
+    const hintEl = document.getElementById("login-hint")!;
+    const submitEl = document.getElementById("login-submit") as HTMLButtonElement;
+    const tabIn = document.getElementById("login-tab-in") as HTMLButtonElement;
+    const tabUp = document.getElementById("login-tab-up") as HTMLButtonElement;
     document.body.classList.add("login");
     document.body.classList.remove("boot");
+    let mode: "login" | "register" = "login";
+
+    const setMode = (m: "login" | "register") => {
+      mode = m;
+      const reg = m === "register";
+      tabIn.setAttribute("aria-pressed", String(!reg));
+      tabUp.setAttribute("aria-pressed", String(reg));
+      hintEl.textContent = reg ? "Creá una cuenta nueva" : "Entrá con tu cuenta";
+      submitEl.textContent = reg ? "Crear cuenta" : "Entrar";
+      passEl.autocomplete = reg ? "new-password" : "current-password";
+      errEl.textContent = "";
+    };
+    tabIn.addEventListener("click", () => setMode("login"));
+    tabUp.addEventListener("click", () => setMode("register"));
 
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
       errEl.textContent = "";
       try {
-        const res = await login(userEl.value.trim(), passEl.value);
+        const res =
+          mode === "register"
+            ? await register(userEl.value.trim(), passEl.value)
+            : await login(userEl.value.trim(), passEl.value);
         setToken(res.token);
         document.body.classList.remove("login");
         document.body.classList.add("boot");
         resolve(res.user);
       } catch (err) {
-        errEl.textContent = err instanceof Error ? err.message : "Error de login";
+        errEl.textContent = err instanceof Error ? err.message : "Error de acceso";
       }
     });
   });
@@ -152,9 +178,18 @@ const hud = bindHud({
   },
   onPickTravelHub: (hubId) => {
     if (confirmTravelDestination(world, hubId)) {
+      syncLookLock();
+    }
+  },
+  onAcceptTravel: () => {
+    if (acceptTravel(world)) {
       markInventoryDirty();
       syncLookLock();
     }
+  },
+  onBackTravelConfirm: () => {
+    backTravelConfirm(world);
+    syncLookLock();
   },
 });
 
@@ -189,7 +224,15 @@ function crouchHeld(): boolean {
   return keys.has("KeyX");
 }
 function uiOpen(): boolean {
-  return world.inventoryOpen || world.characterOpen || world.mapOpen || !!world.travel;
+  return (
+    world.inventoryOpen ||
+    world.characterOpen ||
+    world.mapOpen ||
+    world.travel?.mode === "picking" ||
+    world.travel?.mode === "confirm" ||
+    world.travel?.mode === "inflight" ||
+    !!world.taxi
+  );
 }
 let lmbHeld = false;
 function doAttack(): void {
@@ -256,6 +299,11 @@ window.addEventListener("keydown", (e) => {
     pickupNearest(world);
     markInventoryDirty();
   }
+  if (e.code === "KeyT") {
+    e.preventDefault();
+    if (isTravelLocked(world)) return;
+    if (callTaxi(world)) markInventoryDirty();
+  }
   if (e.code === "KeyI") {
     e.preventDefault();
     if (isTravelLocked(world)) return;
@@ -286,6 +334,18 @@ window.addEventListener("keydown", (e) => {
     syncLookLock();
   }
   if (e.code === "Escape") {
+    if (world.taxi) {
+      e.preventDefault();
+      cancelTaxi(world);
+      markInventoryDirty();
+      return;
+    }
+    if (world.travel?.mode === "confirm") {
+      e.preventDefault();
+      cancelTravelPick(world);
+      syncLookLock();
+      return;
+    }
     if (world.travel?.mode === "picking") {
       e.preventDefault();
       cancelTravelPick(world);
@@ -412,7 +472,8 @@ function syncPeers(): void {
   if (!getToken() || syncBusy) return;
   syncBusy = true;
   flushHits();
-  void fetchPeers()
+  const view = world.spawned ? gameToLatLon(world.player.pos.x, world.player.pos.y) : null;
+  void fetchPeers(view?.lat, view?.lon)
     .then((r) => {
       const peers = r.peers ?? [];
       hud.setPeers(peers);
@@ -425,11 +486,13 @@ function syncPeers(): void {
     });
 }
 setNetShared(!!getToken());
-setInterval(() => persistNow(false), 200);
-setInterval(syncPeers, 200);
+/** ~9 Hz motion/save + snapshot — viable en Vercel sin WS. */
+setInterval(() => persistNow(false), 110);
+setInterval(syncPeers, 110);
 syncPeers();
 
 function readInput(): InputState {
+  if (world.taxi) lookYaw = world.player.facing;
   let moveX = 0;
   let moveY = 0;
   if (!uiOpen()) {

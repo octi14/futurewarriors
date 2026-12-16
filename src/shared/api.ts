@@ -55,6 +55,13 @@ export function login(username: string, password: string): Promise<{ token: stri
   });
 }
 
+export function register(username: string, password: string): Promise<{ token: string; user: PlayerUser }> {
+  return req("/api/auth/register", {
+    method: "POST",
+    body: JSON.stringify({ username, password }),
+  });
+}
+
 export type PeerMotion = {
   facing: number;
   moving: boolean;
@@ -86,6 +93,7 @@ export type PeerPos = {
 export type NetAi = {
   id: string;
   role: "hunter" | "bug" | string;
+  biome?: "plains" | "mountain" | "forest" | "desert";
   lat: number;
   lon: number;
   facing: number;
@@ -113,13 +121,17 @@ export type NetLoot = {
   source?: string;
 };
 
-export function fetchPeers(): Promise<{
+export function fetchPeers(lat?: number, lon?: number): Promise<{
   peers: PeerPos[];
   ais?: NetAi[];
   loot?: NetLoot[];
   damage?: number;
 }> {
-  return req("/api/players");
+  const q =
+    Number.isFinite(lat) && Number.isFinite(lon)
+      ? `?lat=${(lat as number).toFixed(6)}&lon=${(lon as number).toFixed(6)}`
+      : "";
+  return req(`/api/players${q}`);
 }
 
 export function worldHit(payload: {

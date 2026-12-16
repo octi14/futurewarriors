@@ -1,16 +1,25 @@
 import { aggregateCombatElements } from "../shared/elements";
+import { biomeIsElite, classifyBiome, type BugBiome } from "../shared/biome";
 import { createRandomLootItem, isDualWieldable } from "../shared/gear";
-import { resolveUrbanCollision } from "../shared/osmUrban";
+import { clearOsmUrban, resolveUrbanCollision } from "../shared/osmUrban";
 import {
   getHubById,
   haversineKm,
+  AP_HALO,
+  hubsWithin,
+  inAirportSafeZone,
+  nearAirportHalo,
+  nearestAirportForTaxi,
   nearestHub,
+  pushOutAirportSafe,
+  TAXI_COST,
+  TAXI_SPEED,
   TRAVEL_COST,
   travelDurationSec,
   type TransportHub,
   type TransportKind,
 } from "../shared/transport";
-import { latLonToGame, sampleTerrain } from "../shared/worldTerrain";
+import { gameToLatLon, latLonToGame, rebaseOrigin, sampleTerrain } from "../shared/worldTerrain";
 import { getBagItem, moveBagItem, removeBagItem, tryPlaceItem } from "./bag";
 import { netReportDrop, netShared, netTryPickup, queueAiHit } from "./netWorld";
 import type {
@@ -38,12 +47,21 @@ import type {
 } from "../shared/types";
 
 export type TravelState = {
-  mode: "picking" | "inflight";
+  mode: "picking" | "confirm" | "inflight";
   kind: TransportKind;
   from: TransportHub;
   to: TransportHub | null;
   t: number;
   duration: number;
+  /** km del tramo (confirm / inflight). */
+  km?: number;
+};
+
+/** Modo taxi del jugador (solo cliente; no entidad ni DB). */
+export type TaxiState = {
+  destX: number;
+  destZ: number;
+  destHub: TransportHub;
 };
 
 export { BAG_COLS, BAG_ROWS } from "./bag";
@@ -71,8 +89,6 @@ const ENERGY_CHARGE_COST = 16;
 const LOOT_TTL_PLAYER = 30;
 const LOOT_TTL_CORPSE = 60;
 const COIN_TTL = 60;
-/** Chance muy baja de monedas al matar IA */
-const COIN_DROP_CHANCE = 0.04;
 const COIN_DROP_MIN = 1;
 const COIN_DROP_MAX = 3;
 /** Coste base del primer +1 a cada stat; sube exponencialmente */
@@ -92,6 +108,8 @@ const AI_RESPAWN_INTERVAL = 1;
 /** Anillo alrededor del jugador (mundo observable): no spawnear vacío lejos. */
 const AI_SPAWN_MIN = 16;
 const AI_SPAWN_MAX = 58;
+/** Separación mínima entre bichos (no apilar). */
+const AI_SEP = 7.5;
 /** Más allá de esto, se despawnean (nadie los pelea). */
 const AI_DESPAWN_R = 95;
 
@@ -135,6 +153,8 @@ export type WorldState = {
   mapOpen: boolean;
   /** Viaje on-demand por hub (avión/barco simbólico). */
   travel: TravelState | null;
+  /** Taxi a aeropuerto (efímero, no DB). */
+  taxi: TaxiState | null;
   flashlightOn: boolean;
   loot: LootDrop[];
   coinDrops: CoinDrop[];
@@ -200,20 +220,24 @@ function moveSpeedFromCore(core: CoreStats, moveMult = 1): number {
   return Math.min(MAX_MOVE_SPEED, core.speed * MOVE_SPEED_PER_STAT * moveMult);
 }
 
-function makeAi(pos: Vec2, tier = 0, role: "hunter" | "bug" = "bug"): Actor {
+function makeAi(pos: Vec2, tier = 0, role: "hunter" | "bug" = "bug", biome: BugBiome = "plains"): Actor {
   const bug = role === "bug";
+  const elite = bug && biomeIsElite(biome);
+  const t = elite ? tier + 4 : tier;
   const core: CoreStats = {
-    strength: bug ? 3 + tier : 8 + tier,
-    speed: bug ? 5 + (tier % 2) : 7 + (tier % 3),
-    defense: bug ? 1 : 3 + Math.floor(tier / 2),
+    strength: bug ? (elite ? 7 + t : 3 + tier) : 8 + tier,
+    speed: bug ? (elite ? 6 + (t % 3) : 5 + (tier % 2)) : 7 + (tier % 3),
+    defense: bug ? (elite ? 3 + Math.floor(t / 2) : 1) : 3 + Math.floor(tier / 2),
   };
+  const hp = bug ? (elite ? 48 + t * 7 : 28 + tier * 4) : 70 + tier * 8;
   return {
     id: nextId("ai"),
     kind: "ai",
     role,
+    biome: bug ? biome : undefined,
     pos: { x: pos.x, y: pos.y },
-    hp: bug ? 28 + tier * 4 : 70 + tier * 8,
-    maxHp: bug ? 28 + tier * 4 : 70 + tier * 8,
+    hp,
+    maxHp: hp,
     energy: 0,
     maxEnergy: 0,
     core,
@@ -288,6 +312,7 @@ export function createWorld(config: WorldConfig = { mapSize: 180, aiCount: 8, bu
     characterOpen: false,
     mapOpen: false,
     travel: null,
+    taxi: null,
     flashlightOn: false,
     loot: [],
     coinDrops: [],
@@ -525,13 +550,95 @@ export function toggleWorldMap(world: WorldState): void {
 }
 
 export function isTravelLocked(world: WorldState): boolean {
-  return !!world.travel;
+  return !!world.travel || !!world.taxi;
 }
 
-/** E cerca de hub: abre mapa para elegir destino (no programa viajes). */
+/** Entrá en modo taxi: el jugador se mueve solo al aeropuerto más cercano. */
+export function callTaxi(world: WorldState): boolean {
+  if (!world.player.alive || !world.spawned || world.travel || world.taxi) return false;
+  const dest = nearestAirportForTaxi(world.player.pos.x, world.player.pos.y);
+  if (!dest) {
+    setToast(world, "No hay aeropuerto cerca para el taxi");
+    return true;
+  }
+  if (world.coins < TAXI_COST) {
+    setToast(world, `Taxi: ${TAXI_COST}🪙`);
+    return true;
+  }
+  world.coins -= TAXI_COST;
+  world.inventoryOpen = false;
+  world.characterOpen = false;
+  world.mapOpen = false;
+  world.blocking = false;
+  world.taxi = {
+    destX: dest.x + AP_HALO.x,
+    destZ: dest.z + AP_HALO.z,
+    destHub: dest.hub,
+  };
+  setToast(world, `Modo taxi → ${dest.hub.city}`);
+  return true;
+}
+
+export function cancelTaxi(world: WorldState): void {
+  if (!world.taxi) return;
+  world.coins += TAXI_COST;
+  world.taxi = null;
+  world.player.moving = false;
+  world.player.running = false;
+  setToast(world, "Taxi cancelado · reembolso");
+}
+
+function tickTaxi(world: WorldState, dt: number): void {
+  const t = world.taxi;
+  if (!t) return;
+  const p = world.player;
+  const dx = t.destX - p.pos.x;
+  const dz = t.destZ - p.pos.y;
+  const d = Math.hypot(dx, dz) || 1;
+  const step = TAXI_SPEED * dt;
+  if (d <= Math.max(1.2, step)) {
+    const hub = t.destHub;
+    world.taxi = null;
+    const { lat: pLat, lon: pLon } = gameToLatLon(p.pos.x, p.pos.y);
+    const km = haversineKm(pLat, pLon, hub.lat, hub.lon);
+    if (km > 12) {
+      rebaseOrigin(hub.lat, hub.lon);
+      clearOsmUrban();
+      p.pos.x = AP_HALO.x;
+      p.pos.y = AP_HALO.z;
+      world.ais = [];
+      world.loot = [];
+      world.coinDrops = [];
+      world.projectiles = [];
+    } else {
+      const gp = latLonToGame(hub.lat, hub.lon);
+      p.pos.x = gp.x + AP_HALO.x;
+      p.pos.y = gp.z + AP_HALO.z;
+    }
+    p.height = 0;
+    p.velY = 0;
+    p.moving = false;
+    p.running = false;
+    setToast(world, `Llegaste a ${hub.city}`);
+    return;
+  }
+  const nx = dx / d;
+  const nz = dz / d;
+  p.pos.x += nx * step;
+  p.pos.y += nz * step;
+  p.facing = Math.atan2(nx, nz) + Math.PI;
+  p.height = 0;
+  p.velY = 0;
+  p.moving = true;
+  p.running = false;
+  p.walkPhase += dt * 5;
+}
+
+/** E en halo de aeropuerto (o cerca de puerto): abre mapa para elegir destino. */
 export function tryStartTravel(world: WorldState): boolean {
   if (!world.player.alive || !world.spawned || world.travel) return false;
-  const near = nearestHub(world.player.pos.x, world.player.pos.y);
+  const halo = nearAirportHalo(world.player.pos.x, world.player.pos.y);
+  const near = halo ?? nearestHub(world.player.pos.x, world.player.pos.y, undefined, "port");
   if (!near) return false;
   if (world.coins < TRAVEL_COST) {
     setToast(world, `Viaje: ${TRAVEL_COST} monedas`);
@@ -558,12 +665,13 @@ export function tryStartTravel(world: WorldState): boolean {
 }
 
 export function cancelTravelPick(world: WorldState): void {
-  if (!world.travel || world.travel.mode !== "picking") return;
+  if (!world.travel || (world.travel.mode !== "picking" && world.travel.mode !== "confirm")) return;
   world.travel = null;
   world.mapOpen = false;
   setToast(world, "Viaje cancelado");
 }
 
+/** Elegir destino en el mapa → pantalla de confirmación (aún no cobra ni vuela). */
 export function confirmTravelDestination(world: WorldState, hubId: string): boolean {
   const tr = world.travel;
   if (!tr || tr.mode !== "picking") return false;
@@ -572,24 +680,43 @@ export function confirmTravelDestination(world: WorldState, hubId: string): bool
     setToast(world, "Destino inválido");
     return false;
   }
+  const km = haversineKm(tr.from.lat, tr.from.lon, dest.lat, dest.lon);
+  tr.to = dest;
+  tr.km = km;
+  tr.duration = travelDurationSec(tr.kind, km);
+  tr.mode = "confirm";
+  world.mapOpen = false;
+  setToast(world, "Confirmá el viaje");
+  return true;
+}
+
+/** Confirmar vuelo/zarpe desde el modal. */
+export function acceptTravel(world: WorldState): boolean {
+  const tr = world.travel;
+  if (!tr || tr.mode !== "confirm" || !tr.to) return false;
   if (world.coins < TRAVEL_COST) {
     setToast(world, `Necesitás ${TRAVEL_COST} monedas`);
     world.travel = null;
-    world.mapOpen = false;
     return false;
   }
   world.coins -= TRAVEL_COST;
-  const km = haversineKm(tr.from.lat, tr.from.lon, dest.lat, dest.lon);
-  tr.to = dest;
   tr.mode = "inflight";
   tr.t = 0;
-  tr.duration = travelDurationSec(tr.kind, km);
   world.mapOpen = true;
   setToast(
     world,
-    tr.kind === "airport" ? `Despegue → ${dest.city}` : `Zarpe → ${dest.city}`,
+    tr.kind === "airport" ? `Despegue → ${tr.to.city}` : `Zarpe → ${tr.to.city}`,
   );
   return true;
+}
+
+export function backTravelConfirm(world: WorldState): void {
+  const tr = world.travel;
+  if (!tr || tr.mode !== "confirm") return;
+  tr.mode = "picking";
+  tr.to = null;
+  world.mapOpen = true;
+  setToast(world, "Elegí otro destino");
 }
 
 export function tickTravel(world: WorldState, dt: number): void {
@@ -599,13 +726,20 @@ export function tickTravel(world: WorldState, dt: number): void {
   const u = Math.min(1, tr.t / Math.max(0.05, tr.duration));
   if (u < 1) return;
   const dest = tr.to;
-  const gp = latLonToGame(dest.lat, dest.lon);
-  world.player.pos.x = gp.x;
-  world.player.pos.y = gp.z;
+  // Recentrar origen en destino: evita coords enormes (float32 → texturas/mesh “rotos”).
+  rebaseOrigin(dest.lat, dest.lon);
+  clearOsmUrban();
+  // Aeropuerto: spawnear en el halo interior; puerto en origen.
+  world.player.pos.x = dest.kind === "airport" ? AP_HALO.x : 0;
+  world.player.pos.y = dest.kind === "airport" ? AP_HALO.z : 0;
   world.player.height = 0;
   world.player.velY = 0;
   world.player.moving = false;
   world.player.running = false;
+  world.ais = [];
+  world.loot = [];
+  world.coinDrops = [];
+  world.projectiles = [];
   world.travel = null;
   world.mapOpen = false;
   setToast(world, `Llegaste a ${dest.city}`);
@@ -936,9 +1070,9 @@ function updateProjectiles(world: WorldState, dt: number): void {
       const stun = p.stun + extraStun(world);
       ai.stunTimer = Math.max(ai.stunTimer, stun);
       ai.attackSwing = 0;
-      queueAiHit(ai.id, dmg, { x: kx, y: ky }, stun, willKill || !ai.alive);
+      queueAiHit(ai.id, dmg, { x: kx, y: ky }, stun, willKill || !ai.alive, ai.biome ?? "plains");
       if (!ai.alive) {
-        spawnLoot(world, ai.pos);
+        spawnLoot(world, ai.pos, ai.biome ?? "plains");
         setToast(world, "Impacto mortal");
       }
       hit = true;
@@ -1009,24 +1143,32 @@ export function pickupNearest(world: WorldState): void {
   setToast(world, `Recogiste ${best.item.name}`);
 }
 
-function spawnLoot(world: WorldState, pos: Vec2): void {
+function spawnLoot(world: WorldState, pos: Vec2, biome: BugBiome = "plains"): void {
   if (netShared()) return;
-  const item = createRandomLootItem();
-  world.loot.push({
-    id: nextId("loot"),
-    pos: { x: pos.x + (Math.random() - 0.5) * 0.4, y: pos.y + (Math.random() - 0.5) * 0.4 },
-    item,
-    ttl: LOOT_TTL_CORPSE,
-    source: "corpse",
-    age: 0,
-  });
-  maybeSpawnCoins(world, pos);
+  const elite = biomeIsElite(biome);
+  // Llanura: más oro, ítem menos frecuente. Élites: ítem casi seguro + más oro.
+  const dropItem = elite ? Math.random() < 0.88 : Math.random() < 0.28;
+  if (dropItem) {
+    const item = createRandomLootItem({ biome });
+    world.loot.push({
+      id: nextId("loot"),
+      pos: { x: pos.x + (Math.random() - 0.5) * 0.4, y: pos.y + (Math.random() - 0.5) * 0.4 },
+      item,
+      ttl: LOOT_TTL_CORPSE,
+      source: "corpse",
+      age: 0,
+    });
+  }
+  maybeSpawnCoins(world, pos, biome);
 }
 
-function maybeSpawnCoins(world: WorldState, pos: Vec2): void {
-  if (Math.random() > COIN_DROP_CHANCE) return;
-  const amount =
-    COIN_DROP_MIN + Math.floor(Math.random() * (COIN_DROP_MAX - COIN_DROP_MIN + 1));
+function maybeSpawnCoins(world: WorldState, pos: Vec2, biome: BugBiome = "plains"): void {
+  const elite = biomeIsElite(biome);
+  const chance = elite ? 0.55 : 0.72;
+  if (Math.random() > chance) return;
+  const min = elite ? 4 : COIN_DROP_MIN;
+  const max = elite ? 14 : Math.max(COIN_DROP_MAX, 5);
+  const amount = min + Math.floor(Math.random() * (max - min + 1));
   world.coinDrops.push({
     id: nextId("coin"),
     pos: { x: pos.x + (Math.random() - 0.5) * 0.5, y: pos.y + (Math.random() - 0.5) * 0.5 },
@@ -1307,10 +1449,10 @@ function resolveSlashHit(world: WorldState): void {
       const stun = AI_STUN_ON_HIT * stunMult + extraStun(world);
       ai.stunTimer = Math.max(ai.stunTimer, stun);
       ai.attackSwing = 0;
-      queueAiHit(ai.id, raw, { x: kx, y: ky }, stun, willKill || !ai.alive);
+      queueAiHit(ai.id, raw, { x: kx, y: ky }, stun, willKill || !ai.alive, ai.biome ?? "plains");
       hits += 1;
       if (!ai.alive) {
-        spawnLoot(world, ai.pos);
+        spawnLoot(world, ai.pos, ai.biome ?? "plains");
         setToast(world, `${weapon?.name ?? "Golpe"} eliminó un enemigo`);
       }
     }
@@ -1335,13 +1477,14 @@ function resolveSlashHit(world: WorldState): void {
 function spawnNearPlayers(world: WorldState): Vec2 | null {
   if (!world.spawned || !world.player.alive) return null;
   const anchors = [world.player.pos];
-  for (let n = 0; n < 14; n++) {
+  for (let n = 0; n < 22; n++) {
     const a = anchors[Math.floor(Math.random() * anchors.length)]!;
     const ang = Math.random() * Math.PI * 2;
     const r = AI_SPAWN_MIN + Math.random() * (AI_SPAWN_MAX - AI_SPAWN_MIN);
     const x = a.x + Math.cos(ang) * r;
     const y = a.y + Math.sin(ang) * r;
     if (sampleTerrain(x, y).water) continue;
+    if (pointInAnyAirportSafe(x, y)) continue;
     let nearOk = false;
     let tooClose = false;
     for (const p of anchors) {
@@ -1350,16 +1493,55 @@ function spawnNearPlayers(world: WorldState): Vec2 | null {
       if (d <= AI_SPAWN_MAX) nearOk = true;
     }
     if (tooClose || !nearOk) continue;
+    let clash = false;
+    for (const ai of world.ais) {
+      if (!ai.alive) continue;
+      if (dist({ x, y }, ai.pos) < AI_SEP) {
+        clash = true;
+        break;
+      }
+    }
+    if (clash) continue;
     return vec(x, y);
   }
   return null;
 }
 
+function pointInAnyAirportSafe(x: number, z: number): boolean {
+  for (const n of hubsWithin(x, z, 90)) {
+    if (n.hub.kind !== "airport") continue;
+    if (inAirportSafeZone(n.x, n.z, x, z)) return true;
+  }
+  return false;
+}
+
+function ejectBugsFromAirports(world: WorldState): void {
+  for (const ai of world.ais) {
+    if (!ai.alive || ai.role === "hunter") continue;
+    for (const n of hubsWithin(ai.pos.x, ai.pos.y, 90)) {
+      if (n.hub.kind !== "airport") continue;
+      pushOutAirportSafe(n.x, n.z, ai.pos);
+    }
+  }
+}
+
+function biomeAt(pos: Vec2): BugBiome {
+  const th = sampleTerrain(pos.x, pos.y);
+  const { lat } = gameToLatLon(pos.x, pos.y);
+  return classifyBiome(th.elev, lat);
+}
+
 function spawnRole(world: WorldState, role: "hunter" | "bug"): void {
   const pos = spawnNearPlayers(world);
   if (!pos) return;
-  const tier = role === "bug" ? Math.floor(Math.random() * 3) : 2 + Math.floor(Math.random() * 4);
-  world.ais.push(makeAi(pos, tier, role));
+  const biome = role === "bug" ? biomeAt(pos) : "plains";
+  const tier =
+    role === "bug"
+      ? biomeIsElite(biome)
+        ? 2 + Math.floor(Math.random() * 4)
+        : Math.floor(Math.random() * 3)
+      : 2 + Math.floor(Math.random() * 4);
+  world.ais.push(makeAi(pos, tier, role, biome));
 }
 
 function updateAi(world: WorldState, dt: number): void {
@@ -1373,9 +1555,31 @@ function updateAi(world: WorldState, dt: number): void {
     world.ais = world.ais.filter((a) => a.alive || a.deathTimer > 0);
   }
 
-  // Despawn lejos del área observable de jugadores.
+  // Despawn lejos del área observable de jugadores, y nunca bichos sobre agua.
   if (world.player.alive) {
-    world.ais = world.ais.filter((a) => !a.alive || dist(a.pos, world.player.pos) <= AI_DESPAWN_R);
+    world.ais = world.ais.filter((a) => {
+      if (!a.alive) return true;
+      if (dist(a.pos, world.player.pos) > AI_DESPAWN_R) return false;
+      if (a.role !== "hunter" && sampleTerrain(a.pos.x, a.pos.y).water) return false;
+      return true;
+    });
+  }
+
+  // Cull apilados.
+  {
+    const alive = world.ais.filter((a) => a.alive && a.role !== "hunter");
+    const drop = new Set<string>();
+    for (let i = 0; i < alive.length; i++) {
+      const ai = alive[i]!;
+      if (drop.has(ai.id)) continue;
+      for (let j = i + 1; j < alive.length; j++) {
+        const bj = alive[j]!;
+        if (drop.has(bj.id)) continue;
+        if (dist(ai.pos, bj.pos) >= AI_SEP * 0.55) continue;
+        drop.add(ai.hp >= bj.hp ? bj.id : ai.id);
+      }
+    }
+    if (drop.size) world.ais = world.ais.filter((a) => !drop.has(a.id));
   }
 
   world.aiSpawnTimer -= dt;
@@ -1453,6 +1657,38 @@ function updateAi(world: WorldState, dt: number): void {
       }
     }
   }
+
+  // Colisión blanda entre bichos (no se apilan).
+  {
+    const R = 1.55;
+    const alive = world.ais.filter((a) => a.alive && a.role !== "hunter");
+    for (let i = 0; i < alive.length; i++) {
+      const a = alive[i]!;
+      for (let j = i + 1; j < alive.length; j++) {
+        const b = alive[j]!;
+        let dx = a.pos.x - b.pos.x;
+        let dy = a.pos.y - b.pos.y;
+        let d = Math.hypot(dx, dy);
+        if (d >= R * 2) continue;
+        if (d < 1e-4) {
+          dx = 1;
+          dy = 0;
+          d = 1;
+        }
+        const push = ((R * 2 - d) * 0.5) * Math.min(1, dt * 8);
+        const nx = dx / d;
+        const ny = dy / d;
+        a.pos.x += nx * push;
+        a.pos.y += ny * push;
+        b.pos.x -= nx * push;
+        b.pos.y -= ny * push;
+        resolveUrbanCollision(a.pos, 0.35);
+        resolveUrbanCollision(b.pos, 0.35);
+        clampToMap(a.pos, world.config.mapSize);
+        clampToMap(b.pos, world.config.mapSize);
+      }
+    }
+  }
 }
 
 export type InputState = {
@@ -1482,9 +1718,15 @@ export function stepWorld(world: WorldState, dt: number, input: InputState): voi
   }
 
   tickTravel(world, dt);
+  tickTaxi(world, dt);
+  ejectBugsFromAirports(world);
   if (world.travel?.mode === "inflight") {
     world.player.moving = false;
     world.player.running = false;
+    world.blocking = false;
+    return;
+  }
+  if (world.taxi) {
     world.blocking = false;
     return;
   }

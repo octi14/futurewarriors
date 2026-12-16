@@ -38,6 +38,17 @@
         border: 1px solid rgba(196, 165, 116, 0.7); background: rgba(90, 58, 28, 0.95); color: #e8dcc4;
         font: 700 15px/1 Cinzel, Palatino, serif;
       }
+      #login-mode {
+        display: flex; gap: 8px; width: min(92vw, 320px); margin: 0 auto;
+      }
+      #login-mode button {
+        flex: 1; min-height: 40px; border-radius: 4px; cursor: pointer;
+        border: 1px solid rgba(196, 165, 116, 0.35); background: transparent; color: #c4a574;
+        font: 600 13px/1 Cinzel, Palatino, serif;
+      }
+      #login-mode button[aria-pressed=true] {
+        border-color: rgba(196, 165, 116, 0.75); background: rgba(90, 58, 28, 0.55); color: #e8dcc4;
+      }
       #login-error { min-height: 1.2em; color: #e08070; font-size: 14px; }
       #boot {
         position: absolute; inset: 0; z-index: 40;
@@ -180,6 +191,7 @@
       #inv, #char {
         display: none;
         position: absolute; top: 0; bottom: 0;
+        z-index: 18;
         overflow: hidden;
         padding: 10px 14px 12px;
         pointer-events: auto;
@@ -682,6 +694,8 @@
         align-items: stretch;
         gap: 4px;
       }
+      /* Inventario / personaje / mapa: no tapar con el minimapa */
+      body.ui-open #geo-map { display: none; }
       #geo-place {
         font: 700 clamp(10px, 3.2vw, 13px)/1.2 "Cormorant Garamond", Palatino, serif;
         color: #e8dcc4;
@@ -762,6 +776,44 @@
         font: 500 11px/1.3 "Cormorant Garamond", Palatino, serif;
         color: #cabb9d;
       }
+      #travel-confirm {
+        display: none; position: absolute; inset: 0; z-index: 28;
+        align-items: center; justify-content: center;
+        padding: 16px; background: rgba(8, 6, 4, 0.72);
+      }
+      #travel-confirm.show { display: flex; }
+      #travel-confirm .tc-card {
+        width: min(92vw, 360px); padding: 18px 16px 14px;
+        border: 1px solid rgba(196, 165, 116, 0.55);
+        background: linear-gradient(165deg, #2a1e14 0%, #14100c 100%);
+        color: #e8dcc4; border-radius: 6px;
+        font-family: "Cormorant Garamond", Palatino, Georgia, serif;
+        box-shadow: 0 12px 40px rgba(0,0,0,.45);
+      }
+      #travel-confirm h2 {
+        margin: 0 0 12px; font: 700 20px/1.2 Cinzel, Palatino, serif;
+        letter-spacing: 0.06em;
+      }
+      #travel-confirm .tc-row {
+        display: flex; justify-content: space-between; gap: 12px;
+        padding: 6px 0; border-bottom: 1px solid rgba(196,165,116,.18);
+        font-size: 15px;
+      }
+      #travel-confirm .tc-row b { font-weight: 700; color: #f0e6d0; }
+      #travel-confirm .coin,
+      .coin {
+        font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif;
+        font-style: normal;
+        font-weight: 400;
+      }
+      #travel-confirm .tc-actions { display: flex; gap: 8px; margin-top: 14px; }
+      #travel-confirm button {
+        flex: 1; min-height: 44px; border-radius: 4px; cursor: pointer;
+        border: 1px solid rgba(196, 165, 116, 0.55);
+        font: 700 14px/1 Cinzel, Palatino, serif; color: #e8dcc4;
+      }
+      #tc-back { background: transparent; }
+      #tc-go { background: rgba(90, 58, 28, 0.95); }
       #geo-map-clip {
         position: relative;
         width: 100%;
@@ -854,13 +906,17 @@
     <div id="app">
       <div id="login" aria-label="Login">
         <h1>Future Warriors</h1>
-        <p>Entrá con tu cuenta</p>
+        <p id="login-hint">Entrá con tu cuenta</p>
+        <div id="login-mode" role="group" aria-label="Modo">
+          <button type="button" id="login-tab-in" aria-pressed="true">Entrar</button>
+          <button type="button" id="login-tab-up" aria-pressed="false">Crear cuenta</button>
+        </div>
         <form id="login-form">
           <label for="login-user">Usuario</label>
-          <input id="login-user" name="username" autocomplete="username" required />
+          <input id="login-user" name="username" autocomplete="username" required minlength="3" maxlength="20" pattern="[A-Za-z0-9_]+" />
           <label for="login-pass">Contraseña</label>
-          <input id="login-pass" name="password" type="password" autocomplete="current-password" required />
-          <button type="submit">Entrar</button>
+          <input id="login-pass" name="password" type="password" autocomplete="current-password" required minlength="4" maxlength="72" />
+          <button type="submit" id="login-submit">Entrar</button>
         </form>
         <div id="login-error" role="alert"></div>
       </div>
@@ -923,7 +979,8 @@
           <div><b>I</b> inventario</div>
           <div><b>C</b> personaje / stats</div>
           <div><b>Shift+click</b> tirar ítem</div>
-          <div><b>E</b> recoger loot · viajar en hub (2🪙)</div>
+          <div><b>E</b> loot · halo aeropuerto / puerto (2🪙)</div>
+          <div><b>T</b> modo taxi → aeropuerto (100🪙) · Esc cancela</div>
           <div><b>L</b> o 🔦 linterna</div>
           <div><b>M</b> o click en mapa · planisferio</div>
           <div><b>V</b> o <b>1ª</b> primera persona</div>
@@ -947,6 +1004,19 @@
         </div>
         <div id="inv" class="panel"></div>
         <div id="char" class="panel"></div>
+        <div id="travel-confirm" aria-label="Confirmar viaje">
+          <div class="tc-card">
+            <h2>Confirmar viaje</h2>
+            <div class="tc-row"><span>Origen</span><b id="tc-from">—</b></div>
+            <div class="tc-row"><span>Destino</span><b id="tc-to">—</b></div>
+            <div class="tc-row"><span>Costo</span><b id="tc-cost">—</b></div>
+            <div class="tc-row"><span>Duración est.</span><b id="tc-dur">—</b></div>
+            <div class="tc-actions">
+              <button type="button" id="tc-back">Volver</button>
+              <button type="button" id="tc-go">Confirmar</button>
+            </div>
+          </div>
+        </div>
         <div id="toast" class="panel"></div>
         <div id="tooltip"></div>
         <div id="floaters"></div>

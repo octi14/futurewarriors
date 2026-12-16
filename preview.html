@@ -68,12 +68,24 @@
       <label>rz <input type="range" id="grip-rz" min="-3.15" max="3.15" step="0.01" value="0" style="width:90%" /></label>
       <label>s <input type="range" id="grip-s" min="0.3" max="8" step="0.01" value="1.15" style="width:90%" /></label>
       <div id="grip-readout" class="lbl" style="word-break:break-all;opacity:.85"></div>
+      <div class="lbl">Escudos (click = equipar)</div>
+      <div class="row" id="shield-catalog"></div>
       <div class="lbl">Offhand</div>
       <div class="row" id="gear-offhand">
-        <button type="button" data-kind="shield">Escudo</button>
+        <button type="button" data-kind="shield">Escudo random</button>
         <button type="button" data-kind="daggerOff">Daga</button>
         <button type="button" class="clear" data-clear="offhand">✕</button>
       </div>
+      <div class="lbl">Escudo grip (TEMP — bakear a equipAttach)</div>
+      <div id="shield-grip-status" class="lbl" style="opacity:.75">equipá un escudo</div>
+      <label>sx <input type="range" id="shield-x" min="-2" max="2" step="0.005" value="0" style="width:90%" /></label>
+      <label>sy <input type="range" id="shield-y" min="-2" max="2" step="0.005" value="-0.2" style="width:90%" /></label>
+      <label>sz <input type="range" id="shield-z" min="-2" max="2" step="0.005" value="0.02" style="width:90%" /></label>
+      <label>srx <input type="range" id="shield-rx" min="-6.3" max="6.3" step="0.01" value="-0.07" style="width:90%" /></label>
+      <label>sry <input type="range" id="shield-ry" min="-6.3" max="6.3" step="0.01" value="0" style="width:90%" /></label>
+      <label>srz <input type="range" id="shield-rz" min="-6.3" max="6.3" step="0.01" value="1.57" style="width:90%" /></label>
+      <label>ss <input type="range" id="shield-s" min="0.2" max="8" step="0.01" value="1.25" style="width:90%" /></label>
+      <div id="shield-grip-readout" class="lbl" style="word-break:break-all;opacity:.85"></div>
 
       <div class="lbl">Casco / Armadura / Cinto / Pantalón / Botas</div>
       <div class="row">
