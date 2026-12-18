@@ -1,5 +1,10 @@
 node_modules
 dist
+release
+release-out
+desktop-dist
+*.exe
+*.blockmap
 .DS_Store
 *.local
 .env
@@ -12,3 +17,7 @@ tools/_fix_airport_log.txt
 tools/blender/*.blend1
 
 .vercel
+
+builder/.venv/
+builder/cache/
+tools/.cache/

@@ -1,0 +1,3 @@
+Yellow Taxi Cab LOD0 — https://tevy.dev/models/yellow-taxi
+License: CC0 1.0 Universal (public domain)
+~39k triangles · wheels / steering as separate nodes

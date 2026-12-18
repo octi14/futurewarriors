@@ -9,7 +9,11 @@ import {
   moveBagItemTo,
   callTaxi,
   cancelTaxi,
+  enterTaxiDrive,
+  toggleTaxiCamera,
+  toggleTaxiDoors,
   acceptTravel,
+  airportLandPending,
   backTravelConfirm,
   cancelTravelPick,
   confirmTravelDestination,
@@ -33,8 +37,21 @@ import {
   gameToLatLon,
   pickFixedOrigin,
   pickRandomLandOrigin,
+  rebaseOrigin,
+  sampleTerrain,
   terrainBusy,
 } from "./shared/worldTerrain";
+import { loadBakedRegion, isBakedWorldActive, getBakedRegion } from "./shared/bakedTerrain";
+
+const viteEnv = (import.meta as ImportMeta & { env: Record<string, string | undefined> }).env;
+import {
+  clearOsmUrban,
+  ensureOsmUrban,
+  getUrbanRoads,
+  roadNetworkSignature,
+  urbanContentReady,
+} from "./shared/osmUrban";
+import { activateStreamAtOrigin, resetStreamPredict } from "./shared/worldStream";
 import { unlockWaterAudio } from "./render/waterAudio";
 import {
   fetchPeers,
@@ -56,6 +73,7 @@ import type { BagPlacement, CoreStats, Equipment } from "./shared/types";
 
 const app = document.getElementById("app")!;
 const SPAWN_MODE_KEY = "fw.spawn.mode";
+const WORLD_ID_KEY = "fw.world.id";
 
 function waitLogin(): Promise<PlayerUser> {
   return new Promise((resolve) => {
@@ -132,8 +150,40 @@ function snapshotInventory(world: WorldState): PlayerInventorySave {
 const user = await waitLogin();
 void getToken();
 
+const preferLive = viteEnv.VITE_WORLD_MODE !== "baked";
+const worldId = viteEnv.VITE_WORLD_ID || localStorage.getItem(WORLD_ID_KEY) || "donostia";
+if (!preferLive) {
+  await loadBakedRegion(worldId);
+  if (!getBakedRegion()) {
+    // Sin generación en tiempo real: una región faltante es un error explícito.
+    const msg = `Región bakeada “${worldId}” no encontrada o inválida en /world/${worldId}/. Ejecutá el World Builder (builder/build.py).`;
+    document.body.innerHTML = `<pre style="color:#f66;background:#111;padding:24px;font:14px monospace;white-space:pre-wrap">${msg}</pre>`;
+    localStorage.removeItem(WORLD_ID_KEY);
+    throw new Error(msg);
+  }
+}
+const baked = getBakedRegion();
 const spawnMode = localStorage.getItem(SPAWN_MODE_KEY);
-if (spawnMode === "andes-once") {
+if (baked) {
+  await pickFixedOrigin(baked.manifest.originLat, baked.manifest.originLon);
+  // Spawn sobre la carretera más cercana al origen (evita plazas/parques vacíos).
+  const polys = baked.roads.polys || [];
+  let best = { x: 0, z: 0, d: 1e15 };
+  for (const s of baked.v3?.spawns ?? []) {
+    const d = s[0] * s[0] + s[2] * s[2];
+    if (d < best.d) best = { x: s[0], z: s[2], d };
+  }
+  for (const poly of polys) {
+    for (const pt of poly.pts) {
+      const d = pt.x * pt.x + pt.z * pt.z;
+      if (d < best.d) best = { x: pt.x, z: pt.z, d };
+    }
+  }
+  if (best.d < 1e14) {
+    // defer until world exists — stash on manifest bag
+    (baked as { spawnXZ?: { x: number; z: number } }).spawnXZ = { x: best.x, z: best.z };
+  }
+} else if (spawnMode === "andes-once") {
   localStorage.removeItem(SPAWN_MODE_KEY);
   await pickFixedOrigin(-32.95, -70.2);
 } else if (user.lat != null && user.lon != null && Number.isFinite(user.lat) && Number.isFinite(user.lon)) {
@@ -144,6 +194,13 @@ if (spawnMode === "andes-once") {
 
 const world = createWorld({ mapSize: 80, aiCount: 0, bugCount: 4 });
 applyInventory(world, user.inventory);
+{
+  const spawnXZ = (getBakedRegion() as { spawnXZ?: { x: number; z: number } } | null)?.spawnXZ;
+  if (spawnXZ) {
+    world.player.pos.x = spawnXZ.x;
+    world.player.pos.y = spawnXZ.z;
+  }
+}
 
 const hud = bindHud({
   onEquipBag: (id) => {
@@ -200,6 +257,37 @@ let pointerClientY = window.innerHeight * 0.5;
 
 const render = await createRenderer(app, world.config.mapSize);
 
+if (viteEnv.DEV) {
+  const fwDbg = window as unknown as {
+    __fwWarp: (lat: number, lon: number) => void;
+    __fwRoad: () => { roads: number; sig: string; urban: boolean; spawned: boolean };
+  };
+  fwDbg.__fwWarp = (lat, lon) => {
+    rebaseOrigin(lat, lon);
+    clearOsmUrban();
+    activateStreamAtOrigin();
+    resetStreamPredict();
+    world.player.pos.x = 0;
+    world.player.pos.y = 0;
+    world.spawned = false;
+    ensureOsmUrban(0, 0);
+  };
+  fwDbg.__fwTerr = (x: number, z: number) => sampleTerrain(x, z);
+  fwDbg.__fwTp = (x: number, z: number) => {
+    world.player.pos.x = x;
+    world.player.pos.y = z;
+  };
+  fwDbg.__fwRoad = () => ({
+    roads: getUrbanRoads().length,
+    bridges: getUrbanRoads().filter((r) => r.bridge).length,
+    list: getUrbanRoads(),
+    player: { x: world.player.pos.x, z: world.player.pos.y },
+    sig: roadNetworkSignature(),
+    urban: urbanContentReady(),
+    spawned: world.spawned,
+  });
+}
+
 function projectWorld(worldX: number, worldZ: number, height: number) {
   const cam = render.camera;
   projectScratch.set(worldX, height, worldZ);
@@ -223,6 +311,10 @@ function sprintHeld(): boolean {
 function crouchHeld(): boolean {
   return keys.has("KeyX");
 }
+function camPanelOpen(): boolean {
+  const p = document.getElementById("fp-cam-panel");
+  return !!p && !p.classList.contains("hidden");
+}
 function uiOpen(): boolean {
   return (
     world.inventoryOpen ||
@@ -231,8 +323,24 @@ function uiOpen(): boolean {
     world.travel?.mode === "picking" ||
     world.travel?.mode === "confirm" ||
     world.travel?.mode === "inflight" ||
-    !!world.taxi
+    world.taxi?.mode === "auto" ||
+    camPanelOpen()
   );
+}
+function requestLookLock(): void {
+  const el = render.renderer.domElement;
+  if (!el.isConnected || document.pointerLockElement === el) return;
+  if (document.visibilityState !== "visible" || !document.hasFocus()) return;
+  try {
+    const p = el.requestPointerLock?.();
+    if (p && typeof (p as Promise<void>).catch === "function") {
+      (p as Promise<void>).catch(() => {
+        /* WrongDocumentError / gesto inválido — ignorar */
+      });
+    }
+  } catch {
+    /* ignore */
+  }
 }
 let lmbHeld = false;
 function doAttack(): void {
@@ -288,7 +396,7 @@ window.addEventListener("keydown", (e) => {
   keys.add(e.code);
   if (e.code === "Space") {
     e.preventDefault();
-    if (!uiOpen()) jumpQueued = true;
+    if (!uiOpen() && world.taxi?.mode !== "drive") jumpQueued = true;
   }
   if (e.code === "KeyE") {
     if (isTravelLocked(world)) return;
@@ -303,6 +411,23 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     if (isTravelLocked(world)) return;
     if (callTaxi(world)) markInventoryDirty();
+  }
+  if (e.code === "KeyY") {
+    e.preventDefault();
+    if (world.travel || world.taxi?.mode === "auto") return;
+    if (enterTaxiDrive(world)) {
+      syncLookLock();
+      lookYaw = world.player.facing;
+      render.setFirstPerson(world.taxi?.cam === "cockpit");
+      document.body.classList.toggle("fps", world.taxi?.cam === "cockpit");
+      viewBtn.textContent = world.taxi?.cam === "cockpit" ? "3ª" : "1ª";
+      if (document.pointerLockElement) document.exitPointerLock();
+      markInventoryDirty();
+    }
+  }
+  if (e.code === "KeyF") {
+    e.preventDefault();
+    if (world.taxi && toggleTaxiDoors(world)) markInventoryDirty();
   }
   if (e.code === "KeyI") {
     e.preventDefault();
@@ -319,6 +444,11 @@ window.addEventListener("keydown", (e) => {
   if (e.code === "KeyV") {
     e.preventDefault();
     if (isTravelLocked(world)) return;
+    if (world.taxi && toggleTaxiCamera(world)) {
+      render.setFirstPerson(world.taxi.cam === "cockpit");
+      document.body.classList.toggle("fps", world.taxi.cam === "cockpit");
+      return;
+    }
     toggleView();
   }
   if (e.code === "KeyL") {
@@ -337,7 +467,11 @@ window.addEventListener("keydown", (e) => {
     if (world.taxi) {
       e.preventDefault();
       cancelTaxi(world);
+      render.setFirstPerson(false);
+      document.body.classList.remove("fps");
+      viewBtn.textContent = "1ª";
       markInventoryDirty();
+      syncLookLock();
       return;
     }
     if (world.travel?.mode === "confirm") {
@@ -377,7 +511,7 @@ function toggleView(): void {
   viewBtn.setAttribute("aria-pressed", String(on));
   viewBtn.setAttribute("aria-label", on ? "Tercera persona" : "Primera persona");
   const fine = matchMedia("(pointer: fine)").matches;
-  if (fine && !uiOpen()) render.renderer.domElement.requestPointerLock();
+  if (fine && !uiOpen()) requestLookLock();
   else if (document.pointerLockElement) document.exitPointerLock();
 }
 function syncLookLock(): void {
@@ -386,15 +520,65 @@ function syncLookLock(): void {
   if (uiOpen()) {
     if (document.pointerLockElement) document.exitPointerLock();
   } else {
-    render.renderer.domElement.requestPointerLock();
+    requestLookLock();
   }
 }
 viewBtn.addEventListener("click", (e) => {
   e.stopPropagation();
   toggleView();
 });
+{
+  const camBtn = document.getElementById("fp-cam-btn");
+  const camPanel = document.getElementById("fp-cam-panel");
+  const els = {
+    eyeH: document.getElementById("fp-eyeh") as HTMLInputElement | null,
+    eyeCrouch: document.getElementById("fp-eyec") as HTMLInputElement | null,
+    eyeFwd: document.getElementById("fp-eyefwd") as HTMLInputElement | null,
+    fov: document.getElementById("fp-fov") as HTMLInputElement | null,
+    near: document.getElementById("fp-near") as HTMLInputElement | null,
+    pitch0: document.getElementById("fp-pitch0") as HTMLInputElement | null,
+    bob: document.getElementById("fp-bob") as HTMLInputElement | null,
+    read: document.getElementById("fp-cam-readout"),
+  };
+  const syncSliders = (): void => {
+    const t = render.getFpCamTune();
+    if (els.eyeH) els.eyeH.value = String(t.eyeH);
+    if (els.eyeCrouch) els.eyeCrouch.value = String(t.eyeCrouch);
+    if (els.eyeFwd) els.eyeFwd.value = String(t.eyeFwd);
+    if (els.fov) els.fov.value = String(t.fov);
+    if (els.near) els.near.value = String(t.near);
+    if (els.pitch0) els.pitch0.value = String(t.pitch0);
+    if (els.bob) els.bob.value = String(t.bob);
+    if (els.read) {
+      els.read.textContent = `eyeH ${t.eyeH.toFixed(2)} · fov ${t.fov.toFixed(0)} · fwd ${t.eyeFwd.toFixed(3)}`;
+    }
+  };
+  const applyFromUi = (): void => {
+    render.setFpCamTune({
+      eyeH: parseFloat(els.eyeH?.value ?? "1.58"),
+      eyeCrouch: parseFloat(els.eyeCrouch?.value ?? "0.95"),
+      eyeFwd: parseFloat(els.eyeFwd?.value ?? "0.06"),
+      fov: parseFloat(els.fov?.value ?? "72"),
+      near: parseFloat(els.near?.value ?? "0.045"),
+      pitch0: parseFloat(els.pitch0?.value ?? "-0.28"),
+      bob: parseFloat(els.bob?.value ?? "0.007"),
+    });
+    syncSliders();
+  };
+  syncSliders();
+  for (const el of [els.eyeH, els.eyeCrouch, els.eyeFwd, els.fov, els.near, els.pitch0, els.bob]) {
+    el?.addEventListener("input", applyFromUi);
+  }
+  camBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const open = camPanel?.classList.toggle("hidden") === false;
+    camBtn.setAttribute("aria-pressed", String(open));
+    if (open && document.pointerLockElement) document.exitPointerLock();
+  });
+}
 const torchBtn = document.getElementById("torch-btn")!;
 const andesBtn = document.getElementById("spawn-andes-btn") as HTMLButtonElement | null;
+const regionSelect = document.getElementById("region-select") as HTMLSelectElement | null;
 function setTorchUi(): void {
   torchBtn.setAttribute("aria-pressed", String(world.flashlightOn));
 }
@@ -409,17 +593,42 @@ andesBtn?.addEventListener("click", (e) => {
   localStorage.setItem(SPAWN_MODE_KEY, "andes-once");
   location.reload();
 });
+{
+  void fetch("/world/catalog.json?v=" + Date.now())
+    .then((r) => (r.ok ? r.json() : null))
+    .then((cat: { regions?: { id: string; name: string }[] } | null) => {
+      if (!regionSelect || !cat?.regions?.length) return;
+      regionSelect.innerHTML = "";
+      for (const r of cat.regions) {
+        const opt = document.createElement("option");
+        opt.value = r.id;
+        opt.textContent = r.name.length > 22 ? r.id : r.name;
+        opt.title = r.name;
+        if (r.id === worldId) opt.selected = true;
+        regionSelect.appendChild(opt);
+      }
+    })
+    .catch(() => {});
+  regionSelect?.addEventListener("change", () => {
+    const id = regionSelect.value;
+    if (!id) return;
+    persistNow(true);
+    localStorage.setItem(WORLD_ID_KEY, id);
+    location.reload();
+  });
+}
 
 let lookPointer: number | null = null;
 window.addEventListener("pointerdown", (e) => {
   unlockWaterAudio();
   if (uiOpen() || document.pointerLockElement) return;
   const t = e.target as HTMLElement;
-  if (t.closest("#inv, #char, #help, #combat-hud, #view-btn, #torch-btn, #spawn-andes-btn, #geo-map, #world-map, #login")) return;
+  if (t.closest("#inv, #char, #help, #combat-hud, #view-btn, #torch-btn, #spawn-andes-btn, #fp-cam-btn, #fp-cam-panel, #geo-map, #world-map, #travel-confirm, #login")) return;
   lookPointer = e.pointerId;
 });
 window.addEventListener("pointermove", (e) => {
   if (e.pointerId !== lookPointer || uiOpen()) return;
+  if (world.taxi?.mode === "drive") return;
   lookYaw -= e.movementX * 0.0014;
   render.addPitch(-e.movementY * 0.0011);
 });
@@ -433,6 +642,7 @@ window.addEventListener("pointercancel", (e) => {
 window.addEventListener("mousemove", (e) => {
   pointerClientX = e.clientX;
   pointerClientY = e.clientY;
+  if (world.taxi?.mode === "drive") return;
   if (!uiOpen() && document.pointerLockElement) {
     lookYaw -= e.movementX * 0.0022;
     render.addPitch(-e.movementY * 0.0018);
@@ -440,9 +650,10 @@ window.addEventListener("mousemove", (e) => {
 });
 window.addEventListener("mousedown", (e) => {
   const t = e.target as HTMLElement;
-  if (t.closest("#inv, #char, #help, #combat-hud, #view-btn, #torch-btn, #spawn-andes-btn, #geo-map, #world-map, #login")) return;
+  if (t.closest("#inv, #char, #help, #combat-hud, #view-btn, #torch-btn, #spawn-andes-btn, #fp-cam-btn, #fp-cam-panel, #geo-map, #world-map, #travel-confirm, #login")) return;
+  if (world.taxi?.mode === "drive") return;
   if (!uiOpen() && !document.pointerLockElement && matchMedia("(pointer: fine)").matches) {
-    render.renderer.domElement.requestPointerLock();
+    requestLookLock();
   }
   if (e.button === 0) {
     lmbHeld = true;
@@ -486,16 +697,26 @@ function syncPeers(): void {
     });
 }
 setNetShared(!!getToken());
-/** ~9 Hz motion/save + snapshot — viable en Vercel sin WS. */
-setInterval(() => persistNow(false), 110);
-setInterval(syncPeers, 110);
+/** Motion/save más suave: 110ms saturaba el main thread cada pocos s con JSON. */
+setInterval(() => persistNow(false), 280);
+setInterval(syncPeers, 320);
 syncPeers();
 
 function readInput(): InputState {
-  if (world.taxi) lookYaw = world.player.facing;
+  if (world.taxi?.mode === "auto") lookYaw = world.player.facing;
   let moveX = 0;
   let moveY = 0;
-  if (!uiOpen()) {
+  let vehicleThrottle = 0;
+  let vehicleSteer = 0;
+  let vehicleBrake = 0;
+  if (world.taxi?.mode === "drive" && !world.inventoryOpen && !world.characterOpen && !world.mapOpen) {
+    if (keys.has("KeyW") || keys.has("ArrowUp")) vehicleThrottle += 1;
+    if (keys.has("KeyS") || keys.has("ArrowDown")) vehicleThrottle -= 1;
+    if (keys.has("KeyA") || keys.has("ArrowLeft")) vehicleSteer += 1;
+    if (keys.has("KeyD") || keys.has("ArrowRight")) vehicleSteer -= 1;
+    if (keys.has("Space")) vehicleBrake = 1;
+    lookYaw = world.player.facing;
+  } else if (!uiOpen()) {
     let f = 0;
     let s = 0;
     if (keys.has("KeyW") || keys.has("ArrowUp")) f += 1;
@@ -530,37 +751,67 @@ function readInput(): InputState {
     sprint: sprintHeld(),
     jump,
     crouch: !uiOpen() && crouchHeld(),
-    lookFacing: lookYaw,
+    lookFacing: world.taxi?.mode === "drive" ? null : lookYaw,
+    vehicleThrottle,
+    vehicleSteer,
+    vehicleBrake,
   };
 }
 
 let last = performance.now();
 let bootFrames = 0;
 let bootGood = 0;
-const bootT0 = performance.now();
+let bootT0 = performance.now();
+function armBoot(now: number): void {
+  document.body.classList.add("boot");
+  bootFrames = 0;
+  bootGood = 0;
+  bootT0 = now;
+}
 function spawnPlayer(): void {
   world.spawned = true;
   document.body.classList.remove("boot");
   persistNow(true);
 }
+function bootReady(now: number, rawDt: number): boolean {
+  bootFrames++;
+  const fluid = bootFrames > 10 && rawDt > 0 && rawDt < 1 / 40;
+  bootGood = fluid ? bootGood + 1 : 0;
+  const settled =
+    bootGood >= 24 &&
+    (isBakedWorldActive() || !terrainBusy()) &&
+    !airportLandPending() &&
+    render.isContentReady() &&
+    now - bootT0 > 900;
+  return settled || now - bootT0 > (isBakedWorldActive() ? 2500 : 14000);
+}
 function frame(now: number): void {
   const rawDt = (now - last) / 1000;
   const dt = Math.min(0.05, rawDt);
   last = now;
-  if (!world.spawned) {
+  if (world.spawned) {
+    if (lmbHeld) doAttack();
+    stepWorld(world, dt, readInput());
+    smoothNetAis(world, dt);
+  } else {
     world.time += dt;
-    render.sync(world);
-    bootFrames++;
-    const fluid = bootFrames > 10 && rawDt > 0 && rawDt < 1 / 40;
-    bootGood = fluid ? bootGood + 1 : 0;
-    if ((bootGood >= 24 && !terrainBusy() && now - bootT0 > 900) || now - bootT0 > 14000) spawnPlayer();
+  }
+  if (!world.spawned) {
+    if (!document.body.classList.contains("boot")) armBoot(now);
+    try {
+      render.sync(world);
+    } catch (e) {
+      console.error("[fw] sync boot", e);
+    }
+    if (bootReady(now, rawDt)) spawnPlayer();
     requestAnimationFrame(frame);
     return;
   }
-  if (lmbHeld) doAttack();
-  stepWorld(world, dt, readInput());
-  smoothNetAis(world, dt);
-  render.sync(world);
+  try {
+    render.sync(world);
+  } catch (e) {
+    console.error("[fw] sync", e);
+  }
   hud.update(world, projectWorld);
   requestAnimationFrame(frame);
 }

@@ -3,11 +3,23 @@ import path from "node:path";
 import { defineConfig } from "vite";
 
 export default defineConfig({
+  base: "./",
   build: { target: "es2022" },
   server: {
     port: 5173,
     open: true,
     proxy: {
+      // Fuera de /api para no chocar con el backend :8787.
+      "/fw-overpass": {
+        target: "https://overpass.kumi.systems",
+        changeOrigin: true,
+        rewrite: () => "/api/interpreter",
+      },
+      "/fw-worldcover": {
+        target: "https://esa-worldcover.s3.eu-central-1.amazonaws.com",
+        changeOrigin: true,
+        rewrite: (p) => p.replace(/^\/fw-worldcover/, ""),
+      },
       "/api": { target: "http://127.0.0.1:8787", changeOrigin: true },
     },
   },

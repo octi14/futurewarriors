@@ -1348,6 +1348,62 @@ export function setBootDetailTune(partial: Partial<BootDetailTune>): BootDetailT
   return { ...bootDetailTune };
 }
 
+/** Escala/grosor worn gear — sliders en /preview.html. */
+export type WearTune = {
+  helmScale: number;
+  helmPx: number;
+  helmY: number;
+  helmPz: number;
+  helmRx: number;
+  helmRy: number;
+  helmRz: number;
+  armorInflate: number;
+  pantsInflate: number;
+  bootsInflate: number;
+  sneakerScale: number;
+  /** Lona GLB: offset local en bootGrip (pos / rot rad / scale). */
+  canvasPx: number;
+  canvasPy: number;
+  canvasPz: number;
+  canvasRx: number;
+  canvasRy: number;
+  canvasRz: number;
+  canvasScale: number;
+  /** Sandal: lift extra suave sobre el frame canvas (suela visible). */
+  sandalPy: number;
+  sandalPz: number;
+};
+
+export const wearTune: WearTune = {
+  helmScale: 2.45,
+  helmPx: 0,
+  helmY: 0.14,
+  helmPz: 0.02,
+  helmRx: 0,
+  helmRy: 0,
+  helmRz: 0,
+  /** 1 = shell fino; el detalle va en GLB, no en inflate. */
+  armorInflate: 1.0,
+  pantsInflate: 1.0,
+  bootsInflate: 1.0,
+  sneakerScale: 1.22,
+  // Bakeado preview Lona (2026-12-16)
+  canvasPx: 0,
+  canvasPy: -0.025,
+  canvasPz: 0.09,
+  canvasRx: 1.51,
+  canvasRy: 0.01,
+  canvasRz: 0.06,
+  canvasScale: 1.32,
+  sandalPy: 0.04,
+  sandalPz: 0.025,
+};
+
+export function setWearTune(partial: Partial<WearTune>): WearTune {
+  Object.assign(wearTune, partial);
+  return { ...wearTune };
+}
+
 function measureFootShellFit(
   shellRoot: THREE.Object3D,
   sources: THREE.SkinnedMesh[],
@@ -2417,13 +2473,14 @@ export function buildSkinnedArmor(sources: THREE.SkinnedMesh[], params: ArmorPar
     s === "duster" ||
     s === "poncho" ||
     s === "tabard";
-  const baseInflate = casual
-    ? 0.012 + bulk * 0.01 + (s === "coat" || s === "duster" || s === "tunic" ? 0.006 : 0)
-    : s === "plate" || s === "cuirass"
-      ? 0.02 + bulk * 0.012
-      : s === "padded" || s === "gambeson"
-        ? 0.022 + bulk * 0.014
-        : 0.016 + bulk * 0.01;
+  const baseInflate =
+    (casual
+      ? 0.012 + bulk * 0.01 + (s === "coat" || s === "duster" || s === "tunic" ? 0.006 : 0)
+      : s === "plate" || s === "cuirass"
+        ? 0.02 + bulk * 0.012
+        : s === "padded" || s === "gambeson"
+          ? 0.022 + bulk * 0.014
+          : 0.016 + bulk * 0.01) * wearTune.armorInflate;
 
   const base = createSkinnedShell(sources, {
     boneNames: armorBodyBones(params),
@@ -2856,6 +2913,7 @@ function armorClothesDecors(
  * detalles (cordones/suela) afuera del shell.
  */
 export function buildSkinnedBoots(sources: THREE.SkinnedMesh[], params: BootsParams): THREE.Group {
+  // inflate base se multiplica por wearTune.bootsInflate más abajo
   const style = params.style;
   const r = rng(params.seed);
   const heightClass = bootHeightClass(style);
@@ -2929,6 +2987,7 @@ export function buildSkinnedBoots(sources: THREE.SkinnedMesh[], params: BootsPar
     bias = { x: 1.05, y: 1.1, z: 1.1 };
     shape = { x: 1.04, y: 1.05, z: 1.06 };
   }
+  inflate *= wearTune.bootsInflate;
 
   const layers: THREE.Group[] = [
     createSkinnedShell(sources, {
@@ -3121,7 +3180,7 @@ export function buildSkinnedPants(sources: THREE.SkinnedMesh[], params: PantsPar
   } else {
     inflate = 0.016 + params.length * 0.004;
   }
-  inflate *= 0.85 + shellScale * 0.55;
+  inflate *= (0.85 + shellScale * 0.55) * wearTune.pantsInflate;
   bias = {
     x: bias.x * (1.05 - scaleAmt * 0.2),
     y: bias.y,

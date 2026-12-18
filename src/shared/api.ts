@@ -17,7 +17,13 @@ const TOKEN_KEY = "fw.auth.token";
 
 export function apiBase(): string {
   const env = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env;
-  return (env?.VITE_API_URL || "").replace(/\/$/, "");
+  const fromEnv = (env?.VITE_API_URL || "").replace(/\/$/, "");
+  if (fromEnv) return fromEnv;
+  // Empaquetado Electron (file://) → API local por defecto.
+  if (typeof location !== "undefined" && location.protocol === "file:") {
+    return "http://127.0.0.1:8787";
+  }
+  return "";
 }
 
 export function getToken(): string | null {

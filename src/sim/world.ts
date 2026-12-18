@@ -1,11 +1,18 @@
 import { aggregateCombatElements } from "../shared/elements";
 import { biomeIsElite, classifyBiome, type BugBiome } from "../shared/biome";
 import { createRandomLootItem, isDualWieldable } from "../shared/gear";
-import { clearOsmUrban, resolveUrbanCollision } from "../shared/osmUrban";
+import { clearOsmUrban, resolveUrbanCollision, taxiRoadWaypoint } from "../shared/osmUrban";
+import { clearBakePool } from "../shared/bakePool";
+import {
+  activateStreamAtOrigin,
+  prefetchWorldAtLatLon,
+  resetStreamPredict,
+} from "../shared/worldStream";
 import {
   getHubById,
   haversineKm,
   AP_HALO,
+  ensureAirportOnLand,
   hubsWithin,
   inAirportSafeZone,
   nearAirportHalo,
@@ -13,13 +20,16 @@ import {
   nearestHub,
   pushOutAirportSafe,
   TAXI_COST,
+  TAXI_AUTO_SPEED,
   TAXI_SPEED,
+  TAXI_ACCEL_K,
   TRAVEL_COST,
   travelDurationSec,
   type TransportHub,
   type TransportKind,
 } from "../shared/transport";
-import { gameToLatLon, latLonToGame, rebaseOrigin, sampleTerrain } from "../shared/worldTerrain";
+import { isBakedWorldActive } from "../shared/bakedTerrain";
+import { elevMetersAtLatLon, gameToLatLon, latLonToGame, rebaseOrigin, sampleTerrain } from "../shared/worldTerrain";
 import { getBagItem, moveBagItem, removeBagItem, tryPlaceItem } from "./bag";
 import { netReportDrop, netShared, netTryPickup, queueAiHit } from "./netWorld";
 import type {
@@ -59,9 +69,29 @@ export type TravelState = {
 
 /** Modo taxi del jugador (solo cliente; no entidad ni DB). */
 export type TaxiState = {
+  /** auto → AP; drive → manejo manual. */
+  mode: "auto" | "drive";
   destX: number;
   destZ: number;
-  destHub: TransportHub;
+  destHub: TransportHub | null;
+  /** u/s actuales (velocímetro). */
+  speed: number;
+  /** Cámara del vehículo. */
+  cam: "chase" | "hood" | "cockpit";
+  /** -1..1 volante (visual + física). */
+  steer: number;
+  /** 0..1 carga del motor. */
+  rpm: number;
+  /** Acelerador actual -1..1 (audio / UI). */
+  throttle: number;
+  /** Puertas abiertas (F). */
+  doorsOpen: boolean;
+  /** Inclinación lateral por G (rad). */
+  bodyRoll: number;
+  /** Cabeceo por accel/freno (rad). */
+  bodyPitch: number;
+  /** Velocidad angular yaw (rad/s). */
+  yawRate: number;
 };
 
 export { BAG_COLS, BAG_ROWS } from "./bag";
@@ -550,7 +580,8 @@ export function toggleWorldMap(world: WorldState): void {
 }
 
 export function isTravelLocked(world: WorldState): boolean {
-  return !!world.travel || !!world.taxi;
+  // Drive manual no bloquea (Y sale / V cámara); auto-taxi sí.
+  return !!world.travel || world.taxi?.mode === "auto";
 }
 
 /** Entrá en modo taxi: el jugador se mueve solo al aeropuerto más cercano. */
@@ -571,36 +602,227 @@ export function callTaxi(world: WorldState): boolean {
   world.mapOpen = false;
   world.blocking = false;
   world.taxi = {
+    mode: "auto",
     destX: dest.x + AP_HALO.x,
     destZ: dest.z + AP_HALO.z,
     destHub: dest.hub,
+    speed: TAXI_AUTO_SPEED,
+    cam: "chase",
+    steer: 0,
+    rpm: 0.45,
+    throttle: 0.35,
+    doorsOpen: false,
+    bodyRoll: 0,
+    bodyPitch: 0,
+    yawRate: 0,
   };
   setToast(world, `Modo taxi → ${dest.hub.city}`);
   return true;
 }
 
+/** Conducir taxi a mano (sin destino / sin cobro). */
+export function enterTaxiDrive(world: WorldState): boolean {
+  if (!world.player.alive || !world.spawned || world.travel) return false;
+  if (world.taxi?.mode === "drive") {
+    world.taxi = null;
+    world.player.moving = false;
+    world.player.running = false;
+    setToast(world, "Bajaste del taxi");
+    return true;
+  }
+  if (world.taxi) return false;
+  world.inventoryOpen = false;
+  world.characterOpen = false;
+  world.mapOpen = false;
+  world.blocking = false;
+  world.taxi = {
+    mode: "drive",
+    destX: world.player.pos.x,
+    destZ: world.player.pos.y,
+    destHub: null,
+    speed: 0,
+    cam: "chase",
+    steer: 0,
+    rpm: 0.15,
+    throttle: 0,
+    doorsOpen: false,
+    bodyRoll: 0,
+    bodyPitch: 0,
+    yawRate: 0,
+  };
+  setToast(world, "Taxi · WASD · F puertas · V cámara · Esc salir");
+  return true;
+}
+
+export function toggleTaxiDoors(world: WorldState): boolean {
+  if (!world.taxi) return false;
+  if (Math.abs(world.taxi.speed) > 1.2) {
+    setToast(world, "Pará para abrir puertas");
+    return true;
+  }
+  world.taxi.doorsOpen = !world.taxi.doorsOpen;
+  setToast(world, world.taxi.doorsOpen ? "Puertas abiertas" : "Puertas cerradas");
+  return true;
+}
+
+export function toggleTaxiCamera(world: WorldState): boolean {
+  if (!world.taxi) return false;
+  const order = ["chase", "hood", "cockpit"] as const;
+  const i = order.indexOf(world.taxi.cam);
+  world.taxi.cam = order[(i + 1) % order.length]!;
+  const label = world.taxi.cam === "chase" ? "chase" : world.taxi.cam === "hood" ? "hood" : "cockpit";
+  setToast(world, `Cámara ${label}`);
+  return true;
+}
+
 export function cancelTaxi(world: WorldState): void {
   if (!world.taxi) return;
-  world.coins += TAXI_COST;
+  const refund = world.taxi.mode === "auto";
   world.taxi = null;
   world.player.moving = false;
   world.player.running = false;
-  setToast(world, "Taxi cancelado · reembolso");
+  if (refund) {
+    world.coins += TAXI_COST;
+    setToast(world, "Taxi cancelado · reembolso");
+  } else {
+    setToast(world, "Bajaste del taxi");
+  }
 }
 
-function tickTaxi(world: WorldState, dt: number): void {
+function tickTaxiDrive(world: WorldState, dt: number, input: InputState): void {
+  const t = world.taxi;
+  if (!t || t.mode !== "drive") return;
+  const p = world.player;
+  const steerIn = THREE_CLAMP(input.vehicleSteer, -1, 1);
+  const thrIn = THREE_CLAMP(input.vehicleThrottle, -1, 1);
+  const brakeIn = THREE_CLAMP(input.vehicleBrake ?? 0, 0, 1);
+  // Volante progresivo: más suave al girar rápido, autocentrado firme al soltar.
+  const spdAbs0 = Math.abs(t.speed);
+  const centering = Math.abs(steerIn) < 0.05;
+  const steerLag = centering ? 12 : Math.max(2.8, 7.5 - spdAbs0 * 0.09);
+  t.steer += (steerIn - t.steer) * Math.min(1, dt * steerLag);
+
+  if (t.doorsOpen && (Math.abs(thrIn) > 0.12 || brakeIn > 0.2)) t.doorsOpen = false;
+
+  // —— Longitudinal (m/s²), punta ~115 km/h ——
+  const maxFwd = TAXI_SPEED * (input.sprint ? 1.22 : 1);
+  const maxRev = TAXI_SPEED * 0.28;
+  const spd0 = t.speed;
+  const movingFwd = spd0 > 0.35;
+  const movingRev = spd0 < -0.35;
+  const stopped = !movingFwd && !movingRev;
+
+  // W = gas adelante; S = freno si vas adelante, reverse si parado/vas atrás.
+  let engine = 0;
+  let brake = brakeIn;
+  if (thrIn > 0.05) {
+    engine = thrIn; // acelerar adelante
+  } else if (thrIn < -0.05) {
+    if (movingFwd) brake = Math.max(brake, -thrIn);
+    else engine = thrIn; // reverse (−1..0)
+  }
+
+  // Curva de torque y aero calibradas a maxFwd (para que TAXI_SPEED y el boost manden).
+  const topSpd = Math.max(1, engine >= 0 ? maxFwd : maxRev);
+  // Escala de aceleración: raíz de la punta (no lineal) + perilla TAXI_ACCEL_K.
+  const spdScale = TAXI_ACCEL_K * Math.sqrt(Math.max(1, topSpd / 32));
+  const ratio = Math.min(1, Math.abs(spd0) / topSpd);
+  const torque = engine >= 0 ? 1 - ratio * 0.65 : 1 - ratio * 0.55;
+  const engineAcc =
+    engine >= 0
+      ? engine * (7.5 + torque * 9.5) * spdScale
+      : engine * (5.5 + torque * 6.5) * spdScale;
+
+  const brakeAcc = brake * (movingFwd || stopped ? 18 : 14) * Math.max(1, Math.sqrt(maxFwd / 32));
+  const rolling = 0.55 * Math.sign(spd0 || 0);
+  // Aero calibrada para que el equilibrio a fondo coincida con maxFwd.
+  // Equilibrio a fondo (torque 0.35) = maxFwd.
+  const aeroK = Math.max(1e-6, ((7.5 + 0.35 * 9.5) * spdScale - 0.55) / (maxFwd * maxFwd));
+  const aero = aeroK * spd0 * Math.abs(spd0);
+  let accel = engineAcc - rolling - aero;
+  if (brake > 0.02) {
+    if (stopped && engine >= 0) accel -= brakeAcc * 0.15;
+    else accel -= Math.sign(spd0 || (engine < 0 ? -1 : 1)) * brakeAcc;
+  }
+
+  t.speed += accel * dt;
+  // Coast: sin gas ni freno, decae suave
+  if (Math.abs(thrIn) < 0.05 && brake < 0.05) {
+    t.speed *= Math.exp(-0.35 * dt);
+    if (Math.abs(t.speed) < 0.08) t.speed = 0;
+  }
+  // No cruzar 0 con freno fuerte (quedate parado)
+  if (brake > 0.4 && Math.sign(spd0) !== Math.sign(t.speed) && Math.sign(spd0) !== 0) {
+    t.speed = 0;
+  }
+  t.speed = Math.max(-maxRev, Math.min(maxFwd, t.speed));
+
+  // —— Dirección + ESP (control de estabilidad) ——
+  const v = Math.abs(t.speed);
+  const wheelbase = 2.55;
+  const maxSteerRad = 0.62; // ~35° a baja velocidad
+  // Reduce sensibilidad de dirección con la velocidad (estable en ruta).
+  const speedScale = 1 / (1 + v * v * 0.0065);
+  const steerRad = t.steer * maxSteerRad * speedScale;
+  let yawTarget = v > 0.12 ? (Math.tan(steerRad) / wheelbase) * t.speed : 0;
+  // Tope de aceleración lateral (~1.15 G) para evitar trompos.
+  const maxLatG = 11.5;
+  const maxYaw = v > 0.5 ? maxLatG / v : 2.2;
+  yawTarget = THREE_CLAMP(yawTarget, -maxYaw, maxYaw);
+  const yawDamp = centering ? 14 : 9;
+  t.yawRate += (yawTarget - t.yawRate) * Math.min(1, dt * yawDamp);
+  t.yawRate = THREE_CLAMP(t.yawRate, -maxYaw, maxYaw);
+  p.facing += t.yawRate * dt;
+
+  const longA = (t.speed - spd0) / Math.max(1e-3, dt);
+  const latG = t.speed * t.yawRate;
+  const wantRoll = THREE_CLAMP(latG * 0.014, -0.22, 0.22);
+  const wantPitch = THREE_CLAMP(-longA * 0.01, -0.12, 0.14);
+  t.bodyRoll += (wantRoll - t.bodyRoll) * Math.min(1, dt * 5);
+  t.bodyPitch += (wantPitch - t.bodyPitch) * Math.min(1, dt * 4.5);
+
+  const fx = -Math.sin(p.facing);
+  const fz = -Math.cos(p.facing);
+  p.pos.x += fx * t.speed * dt;
+  p.pos.y += fz * t.speed * dt;
+  p.height = 0;
+  p.velY = 0;
+  p.moving = v > 0.35;
+  p.running = v > maxFwd * 0.7;
+  p.walkPhase += dt * (2 + v * 0.2);
+  t.throttle = engine;
+  t.rpm = Math.min(
+    1,
+    0.08 + (v / maxFwd) * 0.45 + Math.max(0, engine) * 0.4 + brake * 0.1,
+  );
+}
+
+function THREE_CLAMP(v: number, a: number, b: number): number {
+  return Math.max(a, Math.min(b, v));
+}
+
+function tickTaxi(world: WorldState, dt: number, input: InputState): void {
   const t = world.taxi;
   if (!t) return;
+  if (t.mode === "drive") {
+    tickTaxiDrive(world, dt, input);
+    return;
+  }
   const p = world.player;
+  const hub = t.destHub;
+  if (!hub) {
+    world.taxi = null;
+    return;
+  }
   const dx = t.destX - p.pos.x;
   const dz = t.destZ - p.pos.y;
   const d = Math.hypot(dx, dz) || 1;
   const step = TAXI_SPEED * dt;
   if (d <= Math.max(1.2, step)) {
-    const hub = t.destHub;
     world.taxi = null;
     const { lat: pLat, lon: pLon } = gameToLatLon(p.pos.x, p.pos.y);
     const km = haversineKm(pLat, pLon, hub.lat, hub.lon);
+    ensureAirportOnLand(hub);
     if (km > 12) {
       rebaseOrigin(hub.lat, hub.lon);
       clearOsmUrban();
@@ -622,11 +844,23 @@ function tickTaxi(world: WorldState, dt: number): void {
     setToast(world, `Llegaste a ${hub.city}`);
     return;
   }
-  const nx = dx / d;
-  const nz = dz / d;
-  p.pos.x += nx * step;
-  p.pos.y += nz * step;
+  const wp = taxiRoadWaypoint(p.pos.x, p.pos.y, t.destX, t.destZ);
+  const wx = wp.x - p.pos.x;
+  const wz = wp.z - p.pos.y;
+  const wd = Math.hypot(wx, wz) || 1;
+  const nx = wx / wd;
+  const nz = wz / wd;
+  const spdMul = wp.onRoad ? 1 : d < 58 ? 0.9 : 0.78;
+  t.speed = TAXI_AUTO_SPEED * spdMul;
+  t.bodyRoll *= Math.exp(-4 * dt);
+  t.bodyPitch *= Math.exp(-4 * dt);
+  t.yawRate = 0;
+  p.pos.x += nx * t.speed * dt;
+  p.pos.y += nz * t.speed * dt;
   p.facing = Math.atan2(nx, nz) + Math.PI;
+  t.steer *= Math.exp(-4 * dt);
+  t.throttle = 0.35;
+  t.rpm = 0.4 + spdMul * 0.35;
   p.height = 0;
   p.velY = 0;
   p.moving = true;
@@ -637,6 +871,10 @@ function tickTaxi(world: WorldState, dt: number): void {
 /** E en halo de aeropuerto (o cerca de puerto): abre mapa para elegir destino. */
 export function tryStartTravel(world: WorldState): boolean {
   if (!world.player.alive || !world.spawned || world.travel) return false;
+  if (isBakedWorldActive()) {
+    setToast(world, "Modo región bakeada: viaje planetario desactivado");
+    return true;
+  }
   const halo = nearAirportHalo(world.player.pos.x, world.player.pos.y);
   const near = halo ?? nearestHub(world.player.pos.x, world.player.pos.y, undefined, "port");
   if (!near) return false;
@@ -675,6 +913,11 @@ export function cancelTravelPick(world: WorldState): void {
 export function confirmTravelDestination(world: WorldState, hubId: string): boolean {
   const tr = world.travel;
   if (!tr || tr.mode !== "picking") return false;
+  if (isBakedWorldActive()) {
+    // Sin generación en tiempo real: el destino necesita región bakeada propia.
+    setToast(world, "Destino sin región bakeada");
+    return false;
+  }
   const dest = getHubById(hubId);
   if (!dest || dest.kind !== tr.kind || dest.id === tr.from.id) {
     setToast(world, "Destino inválido");
@@ -686,6 +929,7 @@ export function confirmTravelDestination(world: WorldState, hubId: string): bool
   tr.duration = travelDurationSec(tr.kind, km);
   tr.mode = "confirm";
   world.mapOpen = false;
+  prefetchWorldAtLatLon(dest.lat, dest.lon, true);
   setToast(world, "Confirmá el viaje");
   return true;
 }
@@ -703,6 +947,7 @@ export function acceptTravel(world: WorldState): boolean {
   tr.mode = "inflight";
   tr.t = 0;
   world.mapOpen = true;
+  prefetchWorldAtLatLon(tr.to.lat, tr.to.lon, true);
   setToast(
     world,
     tr.kind === "airport" ? `Despegue → ${tr.to.city}` : `Zarpe → ${tr.to.city}`,
@@ -719,16 +964,63 @@ export function backTravelConfirm(world: WorldState): void {
   setToast(world, "Elegí otro destino");
 }
 
+/** Tras aterrizar: reintenta snap a tierra cuando el DEM del destino ya cargó. */
+let pendingLandHubId: string | null = null;
+
+export function airportLandPending(): boolean {
+  return pendingLandHubId != null;
+}
+
+export function tickPendingAirportLand(world: WorldState): void {
+  if (!pendingLandHubId) return;
+  const hub = getHubById(pendingLandHubId);
+  if (!hub) {
+    pendingLandHubId = null;
+    return;
+  }
+  const elev = elevMetersAtLatLon(hub.lat, hub.lon);
+  if (elev == null) return;
+  const moved = ensureAirportOnLand(hub);
+  if (moved || elev >= 8) {
+    rebaseOrigin(hub.lat, hub.lon);
+    clearOsmUrban();
+    clearBakePool();
+    activateStreamAtOrigin();
+    resetStreamPredict();
+    world.player.pos.x = AP_HALO.x;
+    world.player.pos.y = AP_HALO.z;
+    world.player.height = 0;
+    pendingLandHubId = null;
+  }
+}
+
 export function tickTravel(world: WorldState, dt: number): void {
   const tr = world.travel;
   if (!tr || tr.mode !== "inflight" || !tr.to) return;
   tr.t += dt;
+  // Durante el viaje: calentar destino (DEM/OSM/agua) antes de aterrizar.
+  prefetchWorldAtLatLon(tr.to.lat, tr.to.lon);
   const u = Math.min(1, tr.t / Math.max(0.05, tr.duration));
   if (u < 1) return;
   const dest = tr.to;
-  // Recentrar origen en destino: evita coords enormes (float32 → texturas/mesh “rotos”).
+  prefetchWorldAtLatLon(dest.lat, dest.lon, true);
+  // Recentrar origen: proyecciones se regeneran desde geo-cache prefetched.
   rebaseOrigin(dest.lat, dest.lon);
   clearOsmUrban();
+  clearBakePool();
+  activateStreamAtOrigin();
+  resetStreamPredict();
+  if (dest.kind === "airport") {
+    const hub = getHubById(dest.id) ?? dest;
+    ensureAirportOnLand(hub);
+    dest.lat = hub.lat;
+    dest.lon = hub.lon;
+    rebaseOrigin(dest.lat, dest.lon);
+    clearOsmUrban();
+    clearBakePool();
+    activateStreamAtOrigin();
+    pendingLandHubId = hub.id;
+  }
   // Aeropuerto: spawnear en el halo interior; puerto en origen.
   world.player.pos.x = dest.kind === "airport" ? AP_HALO.x : 0;
   world.player.pos.y = dest.kind === "airport" ? AP_HALO.z : 0;
@@ -742,6 +1034,7 @@ export function tickTravel(world: WorldState, dt: number): void {
   world.projectiles = [];
   world.travel = null;
   world.mapOpen = false;
+  world.spawned = false;
   setToast(world, `Llegaste a ${dest.city}`);
 }
 
@@ -885,22 +1178,17 @@ function isRangedWeapon(weapon: ItemInstance | null): boolean {
   return !!weapon && (weapon.kind === "throw" || weapon.kind === "bow" || weapon.kind === "crossbow");
 }
 
-/** Arma a dos manos (arco/ballesta o melee grande). */
+/** Arma a dos manos: arco/ballesta, y muy pocos mandobles / hachas de guerra. */
 export function isTwoHanded(weapon: ItemInstance | null): boolean {
   if (!weapon) return false;
   if (weapon.kind === "bow" || weapon.kind === "crossbow") return true;
   if (weapon.kind === "axe") {
-    return (weapon.params as AxeParams).haftLength >= 0.72;
-  }
-  if (weapon.kind === "club") {
-    const p = weapon.params as ClubParams;
-    if (p.subtype === "nunchaku" || p.subtype === "whip" || p.subtype === "cable" || p.subtype === "pruningShears" || p.subtype === "chain") return false;
-    return p.length >= 0.95;
+    const p = weapon.params as AxeParams;
+    return p.headStyle === "double" && p.haftLength >= 1.2;
   }
   if (weapon.kind === "sword") {
     const p = weapon.params as SwordParams;
-    // Solo mandobles claros (ancho + largo); el resto es 1H
-    return p.bladeType === "wide" && p.bladeLength >= 1.05;
+    return p.bladeType === "wide" && p.bladeLength >= 1.28;
   }
   return false;
 }
@@ -1245,7 +1533,8 @@ function dealDamage(world: WorldState, target: Actor, amount: number, applyGearA
 
 export function tryAttack(world: WorldState, opts?: { sprintHeld?: boolean }): void {
   const player = world.player;
-  if (!player.alive || player.attackCooldown > 0) return;
+  // No re-atacar hasta que termine la animación (cooldown = duración del swing).
+  if (!player.alive || player.attackSwing > 0 || player.attackCooldown > 0) return;
   if (world.blocking) return;
   const weapon = getEquipped(world);
   const stats = getCombatWeaponStats(world);
@@ -1259,6 +1548,26 @@ export function tryAttack(world: WorldState, opts?: { sprintHeld?: boolean }): v
   const ranged = isRangedWeapon(weapon);
   world.combatAnim = pickCombatAnim(world, weapon);
 
+  const spdFactor = 1 + player.core.speed / 100;
+  const atkSpd = Math.max(0.45, stats.attackSpeed * spdFactor);
+  // attackSpeed 1 → SLASH_DURATION; más velocidad = anim más corta.
+  const styleMul = canCharge
+    ? world.chargeKind === "slam"
+      ? 1.2
+      : ranged
+        ? 0.85
+        : world.combatAnim === "twohand"
+          ? 1.15
+          : 1.05
+    : ranged
+      ? 0.85
+      : world.combatAnim === "twohand"
+        ? 1.1
+        : world.combatAnim === "dualL" || world.combatAnim === "dualR"
+          ? 0.85
+          : 1;
+  const swingDur = Math.max(0.16, (SLASH_DURATION * styleMul) / atkSpd);
+
   if (canCharge) {
     player.energy = Math.max(0, player.energy - ENERGY_CHARGE_COST);
     const kind = world.chargeKind;
@@ -1269,16 +1578,9 @@ export function tryAttack(world: WorldState, opts?: { sprintHeld?: boolean }): v
       player.pos.y += player.lastMoveY * lunge;
       clampToMap(player.pos, world.config.mapSize);
     }
-    const spdFactor = 1 + player.core.speed / 100;
-    player.attackCooldown = Math.max(
-      ranged ? 0.22 : 0.28,
-      0.75 / Math.max(0.5, stats.attackSpeed * spdFactor),
-    );
-    const twoH = world.combatAnim === "twohand";
-    player.attackSwing =
-      SLASH_DURATION *
-      (kind === "slam" ? 1.2 : ranged ? 0.85 : twoH ? 1.15 : 1.05);
-    world.attackSwingMax = player.attackSwing;
+    player.attackSwing = swingDur;
+    world.attackSwingMax = swingDur;
+    player.attackCooldown = swingDur;
     world.slashVariant =
       world.combatAnim === "dualL" || world.combatAnim === "throw" || world.combatAnim === "bow"
         ? 1
@@ -1291,14 +1593,9 @@ export function tryAttack(world: WorldState, opts?: { sprintHeld?: boolean }): v
               : 1;
   } else {
     world.chargeKind = "none";
-    const spdFactor = 1 + player.core.speed / 100;
-    player.attackCooldown = Math.max(
-      ranged ? 0.16 : 0.12,
-      0.55 / Math.max(0.5, stats.attackSpeed * spdFactor),
-    );
-    const twoH = world.combatAnim === "twohand";
-    player.attackSwing = SLASH_DURATION * (ranged ? 0.85 : twoH ? 1.1 : world.combatAnim === "dualL" || world.combatAnim === "dualR" ? 0.85 : 1);
-    world.attackSwingMax = player.attackSwing;
+    player.attackSwing = swingDur;
+    world.attackSwingMax = swingDur;
+    player.attackCooldown = swingDur;
     world.slashVariant =
       world.combatAnim === "dualL" || world.combatAnim === "throw" || world.combatAnim === "bow"
         ? 1
@@ -1310,9 +1607,9 @@ export function tryAttack(world: WorldState, opts?: { sprintHeld?: boolean }): v
 
   const spraySub = weapon?.kind === "club" ? (weapon.params as ClubParams).subtype : "";
   if (spraySub === "torch" || spraySub === "insecticide" || spraySub === "aerosol") {
-    player.attackCooldown = Math.min(player.attackCooldown, 0.1);
     player.attackSwing = 0.18;
     world.attackSwingMax = 0.18;
+    player.attackCooldown = 0.18;
   }
 
   if (ranged && weapon) {
@@ -1641,8 +1938,12 @@ function updateAi(world: WorldState, dt: number): void {
     ai.facing = Math.atan2(tx, ty) + Math.PI;
     if (!prey || d > 1.1) {
       const step = ai.speed * dt * (prey ? 1 : 0.55);
-      ai.pos.x += (tx / d) * step;
-      ai.pos.y += (ty / d) * step;
+      const nx = ai.pos.x + (tx / d) * step;
+      const ny = ai.pos.y + (ty / d) * step;
+      if (!pointInAnyAirportSafe(nx, ny)) {
+        ai.pos.x = nx;
+        ai.pos.y = ny;
+      }
       resolveUrbanCollision(ai.pos, 0.35);
       ai.walkPhase += (step / STRIDE_LENGTH) * Math.PI;
       ai.moving = true;
@@ -1689,6 +1990,8 @@ function updateAi(world: WorldState, dt: number): void {
       }
     }
   }
+
+  ejectBugsFromAirports(world);
 }
 
 export type InputState = {
@@ -1708,6 +2011,12 @@ export type InputState = {
   crouch: boolean;
   /** Primera persona: el yaw lo marca la mirada, no el WASD. */
   lookFacing: number | null;
+  /** Taxi drive: acelerador -1..1 (negativo = reverse intent) */
+  vehicleThrottle: number;
+  /** Taxi drive: giro -1..1 (izq +, der −) */
+  vehicleSteer: number;
+  /** Taxi drive: freno 0..1 (Espacio) */
+  vehicleBrake: number;
 };
 
 export function stepWorld(world: WorldState, dt: number, input: InputState): void {
@@ -1718,8 +2027,8 @@ export function stepWorld(world: WorldState, dt: number, input: InputState): voi
   }
 
   tickTravel(world, dt);
-  tickTaxi(world, dt);
-  ejectBugsFromAirports(world);
+  tickPendingAirportLand(world);
+  tickTaxi(world, dt, input);
   if (world.travel?.mode === "inflight") {
     world.player.moving = false;
     world.player.running = false;
@@ -1842,6 +2151,7 @@ export function stepWorld(world: WorldState, dt: number, input: InputState): voi
   }
 
   if (!netShared()) updateAi(world, dt);
+  else ejectBugsFromAirports(world); // net: no updateAi; igual expulsar/suavizar snapshot
 
   // Despawn loot / monedas por TTL + edad de caída
   for (const drop of world.loot) {

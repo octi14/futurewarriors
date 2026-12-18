@@ -4,6 +4,7 @@ import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.j
 import { clone as cloneSkinned } from "three/examples/jsm/utils/SkeletonUtils.js";
 import type { GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
 import type { CombatAnimKind } from "../shared/types";
+import { evalClip, getAnimClips, pickSavedClip, poseToOverlay } from "../animEditor";
 
 export type HeroHandle = {
   root: THREE.Group;
@@ -39,6 +40,8 @@ export type HeroHandle = {
     locFwd?: number,
     locStrafe?: number,
     airborne?: boolean,
+    /** Duración del swing actual (s); escala la anim de ataque. */
+    swingDur?: number,
   ) => void;
   /**
    * Animación de combate.
@@ -254,9 +257,14 @@ export async function createHero(): Promise<HeroHandle> {
   const headBone = findObj(model, ["Head"]) ?? model;
   const canHideHead = headBone !== model;
   let fpsView = false;
+  /** Se redefine cuando existen los grips (casco/torso/botas). */
+  let applyFpsHide = (): void => {
+    for (const skin of bodySkins) skin.visible = !fpsView;
+    skinnedLayer.visible = !fpsView;
+  };
   function setFps(on: boolean): void {
     fpsView = on;
-    if (canHideHead) headBone.scale.setScalar(on ? 0.001 : 1);
+    applyFpsHide();
   }
   function getEyeWorld(out: THREE.Vector3): THREE.Vector3 {
     headBone.updateWorldMatrix(true, false);
@@ -383,6 +391,24 @@ export async function createHero(): Promise<HeroHandle> {
   gloveGripL.rotation.set(0.1, 0, 0);
   gloveGripL.scale.setScalar(2.3);
   midHandL.add(gloveGripL);
+
+  applyFpsHide = (): void => {
+    if (canHideHead) headBone.scale.setScalar(fpsView ? 0.001 : 1);
+    // 1ª: sin cuerpo/gear de torso-cabeza-pies; sí armas y guantes (brazos).
+    for (const skin of bodySkins) skin.visible = !fpsView;
+    skinnedLayer.visible = !fpsView;
+    headGrip.visible = !fpsView;
+    headGrip.scale.setScalar(1);
+    torsoGrip.visible = !fpsView;
+    beltGrip.visible = !fpsView;
+    bootGripL.visible = !fpsView;
+    bootGripR.visible = !fpsView;
+    handGrip.visible = true;
+    offhandGrip.visible = true;
+    gloveGripL.visible = true;
+    gloveGripR.visible = true;
+  };
+  applyFpsHide();
 
   const mixer = new THREE.AnimationMixer(model);
   const byName = new Map(gltf.animations.map((c) => [c.name, c]));
@@ -926,6 +952,7 @@ export async function createHero(): Promise<HeroHandle> {
 
   let wasAir = false;
   let swingOn = false;
+  let locoAnimT = 0;
 
   function combatAction(): THREE.AnimationAction {
     if (lastAnim === "punch") return punch;
@@ -944,7 +971,13 @@ export async function createHero(): Promise<HeroHandle> {
     _locFwd = 1,
     _locStrafe = 0,
     airborne = false,
+    swingDur = 0.52,
   ): void {
+    locoAnimT += dt;
+    // Solo idle bakeado (fw-anims); walk/run/jump siguen del GLB.
+    const useIdleBake =
+      !swinging && !moving && !airborne && pickSavedClip(false, false, false, false, lastAnim, stance) === "idle";
+    const idleBake = useIdleBake ? getAnimClips().idle : undefined;
     if (swinging) {
       idle.weight = 0;
       walk.weight = 0;
@@ -961,7 +994,7 @@ export async function createHero(): Promise<HeroHandle> {
         act.paused = false;
         act.weight = 1;
         const dur = Math.max(0.2, act.getClip().duration);
-        act.timeScale = dur / 0.52;
+        act.timeScale = dur / Math.max(0.12, swingDur);
         act.play();
       } else act.weight = 1;
       swingOn = true;
@@ -982,19 +1015,24 @@ export async function createHero(): Promise<HeroHandle> {
       walk.weight = THREE.MathUtils.damp(walk.weight, wantWalk ? 1 : 0, 12, dt);
       run.weight = THREE.MathUtils.damp(run.weight, wantRun ? 1 : 0, 12, dt);
       jump.weight = THREE.MathUtils.damp(jump.weight, airborne ? 1 : 0, 16, dt);
-      idle.weight = THREE.MathUtils.damp(idle.weight, !moving && !airborne ? 1 : 0, 12, dt);
+      idle.weight = THREE.MathUtils.damp(idle.weight, idleBake ? 0 : !moving && !airborne ? 1 : 0, 12, dt);
       if (airborne && !wasAir) jump.reset().play();
       wasAir = airborne;
     }
     mixer.update(dt);
-    poseOverlay = null;
+    if (idleBake) {
+      poseOverlay = poseToOverlay(evalClip(idleBake, locoAnimT, false));
+      applyPoseOverlay();
+    } else {
+      poseOverlay = null;
+    }
     if (!swinging) {
       resetHandGrip();
       if (stance === "twohand") applyTwoHandCarry();
     } else if (lastAnim === "punch") closeFists(true);
     const gripping = !!handGrip.children[0]?.userData.twoHandGrip;
     if (gripping) closeFists(stance === "twohand" || (swinging && lastAnim === "twohand"));
-    if (canHideHead) headBone.scale.setScalar(fpsView ? 0.001 : 1);
+    applyFpsHide();
   }
 
   return {

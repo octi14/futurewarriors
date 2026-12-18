@@ -93,8 +93,38 @@ def disc(name, r, y, th, material, segs=SEGS):
     return lathe_y(name, [(0, y), (r, y), (r, y + th), (0, y + th)], segs, material)
 
 
+def _apply_mods(ob):
+    bpy.ops.object.select_all(action="DESELECT")
+    bpy.context.view_layer.objects.active = ob
+    ob.select_set(True)
+    for mod in list(ob.modifiers):
+        try:
+            bpy.ops.object.modifier_apply(modifier=mod.name)
+        except Exception:
+            pass
+
+
+def _solidify(ob, thickness=0.01):
+    """Da volumen a shells lathe/cúpula (evita cascos huecos)."""
+    _apply_mods(ob)
+    bpy.ops.object.select_all(action="DESELECT")
+    bpy.context.view_layer.objects.active = ob
+    ob.select_set(True)
+    mod = ob.modifiers.new(name="sol", type="SOLIDIFY")
+    mod.thickness = thickness
+    mod.offset = -1.0  # engrosa hacia afuera
+    bpy.ops.object.modifier_apply(modifier=mod.name)
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.mesh.normals_make_consistent(inside=False)
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+
 def dump(name):
     OUT.mkdir(parents=True, exist_ok=True)
+    for ob in list(bpy.context.scene.objects):
+        if ob.type == "MESH":
+            _solidify(ob, 0.01)
     bpy.ops.object.select_all(action="SELECT")
     bpy.context.view_layer.objects.active = bpy.context.scene.objects[0]
     bpy.ops.wm.save_as_mainfile(filepath=str(BLEND / f"helm_{name}.blend"))

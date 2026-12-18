@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { gameToLatLon, sampleTerrain } from "../shared/worldTerrain";
 import { urbanCoverage } from "../shared/osmUrban";
+import { landCoverWeights } from "../shared/landCover";
 
 export type LodRingDef = {
   /** Ancho total del anillo (unidades de juego). */
@@ -13,11 +14,12 @@ export type LodRingDef = {
   skirt: number;
 };
 
-/** Cerca denso → lejos grueso. size ≈ km reales * WORLD_SCALE. */
+/** Cerca denso → lejos grueso. Anillo 0 más denso = bordes/pavimento más limpios. */
 export const DEFAULT_RINGS: LodRingDef[] = [
-  { size: 400, segs: 128, hole: 0, skirt: 16 },
-  { size: 1500, segs: 112, hole: 380, skirt: 36 },
-  { size: 6400, segs: 144, hole: 1420, skirt: 80 },
+  { size: 280, segs: 280, hole: 0, skirt: 10 },
+  { size: 900, segs: 160, hole: 260, skirt: 28 },
+  { size: 2800, segs: 128, hole: 860, skirt: 56 },
+  { size: 7200, segs: 120, hole: 2680, skirt: 90 },
 ];
 
 type RingRuntime = {
@@ -28,6 +30,9 @@ type RingRuntime = {
   wPos: THREE.BufferAttribute;
   gUv: THREE.BufferAttribute;
   gCol: THREE.BufferAttribute;
+  /** WorldCover: (grass, rock, sand, snow) y (dirt, tundra, ok). */
+  gLcA: THREE.BufferAttribute;
+  gLcB: THREE.BufferAttribute;
   gElev: THREE.BufferAttribute;
   gRoad: THREE.BufferAttribute;
   wFlow: THREE.BufferAttribute;
@@ -44,6 +49,8 @@ export type TerrainLod = {
   group: THREE.Group;
   beginPaint: (ox: number, oz: number) => void;
   tickPaint: (budget?: number) => boolean;
+  /** Solo attribute `road` (cuando llega OSM); barato vs repaint completo. */
+  refreshRoads: (ox: number, oz: number) => void;
   setOrigin: (ox: number, oz: number) => void;
   setSatBox: (box: { tx0: number; ty0: number; tw: number; th: number; z: number }) => void;
   dispose: () => void;
@@ -59,6 +66,7 @@ type PaintJob = {
 
 const sandC = new THREE.Color(0xc2a56b);
 const tint = new THREE.Color();
+const lcW = new Float32Array(6);
 
 /** Geometría anillo cuadrado + skirts en bordes internos/externos. */
 function buildRingGeometry(def: LodRingDef): {
@@ -173,6 +181,10 @@ export function createTerrainLod(
     const wFlow = new THREE.BufferAttribute(new Float32Array(n * 2), 2);
     const wWet = new THREE.BufferAttribute(new Float32Array(n), 1);
     const wDepth = new THREE.BufferAttribute(new Float32Array(n), 1);
+    const gLcA = new THREE.BufferAttribute(new Float32Array(n * 4), 4);
+    const gLcB = new THREE.BufferAttribute(new Float32Array(n * 3), 3);
+    geo.setAttribute("lcA", gLcA);
+    geo.setAttribute("lcB", gLcB);
     geo.setAttribute("color", gCol);
     geo.setAttribute("elev", gElev);
     geo.setAttribute("road", gRoad);
@@ -196,6 +208,8 @@ export function createTerrainLod(
       wPos,
       gUv,
       gCol,
+      gLcA,
+      gLcB,
       gElev,
       gRoad,
       wFlow,
@@ -217,8 +231,8 @@ export function createTerrainLod(
     const t = sampleTerrain(wx, wz);
     const skirtDrop = ring.isSkirt[vi] ? ring.def.skirt : 0;
     const u = t.water ? 0 : urbanCoverage(wx, wz);
-    const roadCarve = u > 0.08 ? u * 0.22 : 0;
-    ring.gPos.setY(vi, t.h - skirtDrop - roadCarve);
+    // Sin cavar bajo rutas: el asfalto se drapeá encima del DEM.
+    ring.gPos.setY(vi, t.h - skirtDrop);
     ring.wPos.setY(vi, (t.water ? t.surface : t.h - 8) - skirtDrop);
     ring.wFlow.setXY(vi, t.flowX, t.flowZ);
     ring.wWet.setX(vi, t.water ? 1 : 0);
@@ -233,6 +247,12 @@ export function createTerrainLod(
     if (t.water) tint.copy(sandC).lerp(new THREE.Color(0x1a1610), Math.min(0.92, 0.35 + t.depth * 0.04));
     else tint.setRGB(0.92, 0.92, 0.9);
     ring.gCol.setXYZ(vi, tint.r, tint.g, tint.b);
+    if (landCoverWeights(lat, lon, lcW)) {
+      ring.gLcA.setXYZW(vi, lcW[0]!, lcW[1]!, lcW[2]!, lcW[3]!);
+      ring.gLcB.setXYZ(vi, lcW[4]!, lcW[5]!, 1);
+    } else {
+      ring.gLcB.setZ(vi, 0);
+    }
     ring.gElev.setX(vi, t.elev);
     ring.gRoad.setX(vi, u);
   };
@@ -248,6 +268,19 @@ export function createTerrainLod(
     },
     beginPaint(ox, oz) {
       paint = { ox, oz, ring: 0, i: 0, satN: 2 ** satBox.z };
+    },
+    refreshRoads(ox, oz) {
+      // Solo anillo cercano: la máscara hi-res cubre el detalle; lejos no vale el hitch.
+      const ring = runtimes[0];
+      if (!ring) return;
+      for (let i = 0; i < ring.surfaceIdx.length; i++) {
+        const vi = ring.surfaceIdx[i]!;
+        const wx = ox + ring.gPos.getX(vi);
+        const wz = oz + ring.gPos.getZ(vi);
+        const t = sampleTerrain(wx, wz);
+        ring.gRoad.setX(vi, t.water ? 0 : urbanCoverage(wx, wz));
+      }
+      ring.gRoad.needsUpdate = true;
     },
     tickPaint(budget = 12_000) {
       if (!paint) return false;
@@ -268,6 +301,8 @@ export function createTerrainLod(
           ring.wPos.needsUpdate = true;
           ring.gUv.needsUpdate = true;
           ring.gCol.needsUpdate = true;
+          ring.gLcA.needsUpdate = true;
+          ring.gLcB.needsUpdate = true;
           ring.gElev.needsUpdate = true;
           ring.gRoad.needsUpdate = true;
           ring.wFlow.needsUpdate = true;

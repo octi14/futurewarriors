@@ -19,8 +19,8 @@ const OSM_Z = 9;
 const ELEV_Z = 8; // ~coarse, alcanza para océano vs tierra
 /** Por encima: casi seguro no es océano → no OSM. */
 const SAFE_M = 25;
-const MAX_R_DEG = 0.7;
-const STEP_DEG = 0.028;
+const MAX_R_DEG = 0.95;
+const STEP_DEG = 0.024;
 const UA = "FutureWarriors/1.0 (airport land fix; local-dev)";
 
 mkdirSync(TILE_DIR, { recursive: true });
@@ -170,11 +170,12 @@ async function main() {
     const h = airports[i];
     try {
       const elev = await elevMeters(h.lat, h.lon);
-      if (elev > SAFE_M) {
+      // Re-chequear también los “ya movidos”: muchos quedaron en agua por el criterio flojo.
+      if (elev > SAFE_M && !(await isOsmWater(h.lat, h.lon))) {
         skippedHigh++;
       } else {
         suspects++;
-        if (await isOsmWater(h.lat, h.lon)) wet.push(h);
+        if (elev < 8 || (await isOsmWater(h.lat, h.lon))) wet.push(h);
       }
     } catch (e) {
       console.warn(`\nskip ${h.id}: ${e.message || e}`);
@@ -186,7 +187,7 @@ async function main() {
       );
     }
   }
-  console.log(`\nOn water (OSM among low elev): ${wet.length}`);
+  console.log(`\nStill wet / low elev: ${wet.length}`);
 
   let moved = 0;
   let failed = 0;
@@ -195,9 +196,7 @@ async function main() {
     let best = null;
     for (const c of spiralCandidates(h.lat, h.lon)) {
       try {
-        const e = await elevMeters(c.lat, c.lon);
-        if (e <= SAFE_M && (await isOsmWater(c.lat, c.lon))) continue;
-        if (e > 3 || !(await isOsmWater(c.lat, c.lon))) {
+        if (await isDryLand(c.lat, c.lon)) {
           best = c;
           break;
         }
@@ -218,6 +217,14 @@ async function main() {
   writeFileSync(PATH, JSON.stringify({ hubs }));
   console.log(`Wrote ${PATH}`);
   console.log(`Done. moved=${moved} failed=${failed} skippedHigh=${skippedHigh}`);
+}
+
+/** Tierra firme: elevación alta Y no agua OSM (antes `e>3 || !water` dejaba aeropuertos en el mar). */
+async function isDryLand(lat, lon) {
+  const e = await elevMeters(lat, lon);
+  if (e < 8) return false;
+  if (await isOsmWater(lat, lon)) return false;
+  return true;
 }
 
 main().catch((e) => {

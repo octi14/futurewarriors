@@ -81,6 +81,9 @@ export function bindHud(handlers: {
   const invEl = document.getElementById("inv")!;
   const charEl = document.getElementById("char")!;
   const toastEl = document.getElementById("toast")!;
+  const speedoEl = document.getElementById("taxi-speedo");
+  const speedoSpd = speedoEl?.querySelector(".spd") as HTMLElement | null;
+  const speedoCam = speedoEl?.querySelector(".cam") as HTMLElement | null;
   const floatersEl = document.getElementById("floaters")!;
   const tipEl = document.getElementById("tooltip")!;
   const compassRose = document.getElementById("compass-rose")!;
@@ -797,6 +800,17 @@ export function bindHud(handlers: {
       toastEl.classList.add("show");
     } else {
       toastEl.classList.remove("show");
+    }
+
+    if (speedoEl && speedoSpd) {
+      if (world.taxi) {
+        const kmh = Math.round(Math.abs(world.taxi.speed) * 2.15);
+        speedoSpd.textContent = String(kmh);
+        if (speedoCam) speedoCam.textContent = world.taxi.cam;
+        speedoEl.classList.add("on");
+      } else {
+        speedoEl.classList.remove("on");
+      }
     }
 
     const bits: string[] = [];

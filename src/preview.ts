@@ -36,7 +36,7 @@ import {
 import { preloadFixedWeapons, setWeaponJet, tickHangChains } from "./render/itemMesh";
 import { SLASH_DURATION } from "./sim/world";
 import { createDaggerItem, createSwordItem, randomSwordSeed } from "./shared/swords";
-import { setBootDetailTune } from "./render/skinnedGear";
+import { setWearTune } from "./render/skinnedGear";
 import type {
   AxeParams,
   BootsParams,
@@ -431,6 +431,8 @@ function setTestBoots(style: BootsParams["style"], metalTone: BootsParams["metal
   const p = b.params as BootsParams;
   p.style = style;
   p.metalTone = metalTone;
+  if (style === "crocs") p.leatherHue = 0.08;
+  // canvas: hue libre (cloneFixedBoot ya randomiza color de lona)
   if (style === "greaves" || style === "trail" || style === "combat") p.height = 0.42;
   else if (style === "military") p.height = 0.32;
   equipment.boots = b;
@@ -459,53 +461,102 @@ function setTestShield(
   focusShield();
 }
 
-/** TEMP: sliders empeine — bakear valores y borrar UI. */
-const bootTuneEls = {
-  y0: document.getElementById("boot-y0") as HTMLInputElement | null,
-  y1: document.getElementById("boot-y1") as HTMLInputElement | null,
-  zPad: document.getElementById("boot-zpad") as HTMLInputElement | null,
-  pitch: document.getElementById("boot-pitch") as HTMLInputElement | null,
-  toeLen: document.getElementById("boot-toelen") as HTMLInputElement | null,
-  toePad: document.getElementById("boot-toepad") as HTMLInputElement | null,
-  read: document.getElementById("boot-tune-readout"),
+const wearTuneEls = {
+  helm: document.getElementById("wear-helm") as HTMLInputElement | null,
+  helmx: document.getElementById("wear-helmx") as HTMLInputElement | null,
+  helmy: document.getElementById("wear-helmy") as HTMLInputElement | null,
+  helmz: document.getElementById("wear-helmz") as HTMLInputElement | null,
+  helmrx: document.getElementById("wear-helmrx") as HTMLInputElement | null,
+  helmry: document.getElementById("wear-helmry") as HTMLInputElement | null,
+  helmrz: document.getElementById("wear-helmrz") as HTMLInputElement | null,
+  armor: document.getElementById("wear-armor") as HTMLInputElement | null,
+  pants: document.getElementById("wear-pants") as HTMLInputElement | null,
+  boots: document.getElementById("wear-boots") as HTMLInputElement | null,
+  sneaker: document.getElementById("wear-sneaker") as HTMLInputElement | null,
+  read: document.getElementById("wear-tune-readout"),
 };
-function applyBootTuneFromUi(): void {
-  const y0 = parseFloat(bootTuneEls.y0?.value ?? "-0.2");
-  const y1 = parseFloat(bootTuneEls.y1?.value ?? "0.08");
-  const zPad = parseFloat(bootTuneEls.zPad?.value ?? "0.04");
-  const pitchMul = parseFloat(bootTuneEls.pitch?.value ?? "1");
-  const toeLen = parseFloat(bootTuneEls.toeLen?.value ?? "0.22");
-  const toePad = parseFloat(bootTuneEls.toePad?.value ?? "0.004");
-  setBootDetailTune({ y0, y1, zPad, pitchMul, toeLen, toePad });
-  if (bootTuneEls.read) {
-    bootTuneEls.read.textContent = `y0 ${y0.toFixed(2)} · y1 ${y1.toFixed(2)} · z ${zPad.toFixed(3)} · p ${pitchMul.toFixed(2)} · toe ${toeLen.toFixed(2)}/${toePad.toFixed(4)}`;
+function applyWearTuneFromUi(): void {
+  const helmScale = parseFloat(wearTuneEls.helm?.value ?? "2.45");
+  const helmPx = parseFloat(wearTuneEls.helmx?.value ?? "0");
+  const helmY = parseFloat(wearTuneEls.helmy?.value ?? "0.14");
+  const helmPz = parseFloat(wearTuneEls.helmz?.value ?? "0.02");
+  const helmRx = parseFloat(wearTuneEls.helmrx?.value ?? "0");
+  const helmRy = parseFloat(wearTuneEls.helmry?.value ?? "0");
+  const helmRz = parseFloat(wearTuneEls.helmrz?.value ?? "0");
+  const armorInflate = parseFloat(wearTuneEls.armor?.value ?? "1");
+  const pantsInflate = parseFloat(wearTuneEls.pants?.value ?? "1");
+  const bootsInflate = parseFloat(wearTuneEls.boots?.value ?? "1");
+  const sneakerScale = parseFloat(wearTuneEls.sneaker?.value ?? "1.22");
+  setWearTune({
+    helmScale,
+    helmPx,
+    helmY,
+    helmPz,
+    helmRx,
+    helmRy,
+    helmRz,
+    armorInflate,
+    pantsInflate,
+    bootsInflate,
+    sneakerScale,
+  });
+  if (wearTuneEls.read) {
+    wearTuneEls.read.textContent = `helm s${helmScale.toFixed(2)} pos ${helmPx.toFixed(3)} ${helmY.toFixed(3)} ${helmPz.toFixed(3)} · rot ${helmRx.toFixed(2)} ${helmRy.toFixed(2)} ${helmRz.toFixed(2)} · armor ${armorInflate.toFixed(2)} · pants ${pantsInflate.toFixed(2)} · boot ${bootsInflate.toFixed(2)} · snk ${sneakerScale.toFixed(2)}`;
   }
-  localStorage.setItem("fw.preview.bootTune", JSON.stringify({ y0, y1, zPad, pitchMul }));
-  if (equipment.boots) rebuild();
+  localStorage.setItem(
+    "fw.preview.wearTune",
+    JSON.stringify({
+      helmScale,
+      helmPx,
+      helmY,
+      helmPz,
+      helmRx,
+      helmRy,
+      helmRz,
+      armorInflate,
+      pantsInflate,
+      bootsInflate,
+      sneakerScale,
+    }),
+  );
+  rebuild();
 }
 try {
-  const raw = localStorage.getItem("fw.preview.bootTune");
+  const raw = localStorage.getItem("fw.preview.wearTune");
   if (raw) {
-    const s = JSON.parse(raw) as { y0?: number; y1?: number; zPad?: number; pitchMul?: number };
-    if (bootTuneEls.y0 && typeof s.y0 === "number") bootTuneEls.y0.value = String(s.y0);
-    if (bootTuneEls.y1 && typeof s.y1 === "number") bootTuneEls.y1.value = String(s.y1);
-    if (bootTuneEls.zPad && typeof s.zPad === "number") bootTuneEls.zPad.value = String(s.zPad);
-    if (bootTuneEls.pitch && typeof s.pitchMul === "number") bootTuneEls.pitch.value = String(s.pitchMul);
+    const s = JSON.parse(raw) as Record<string, number>;
+    if (wearTuneEls.helm && typeof s.helmScale === "number") wearTuneEls.helm.value = String(s.helmScale);
+    if (wearTuneEls.helmx && typeof s.helmPx === "number") wearTuneEls.helmx.value = String(s.helmPx);
+    if (wearTuneEls.helmy && typeof s.helmY === "number") wearTuneEls.helmy.value = String(s.helmY);
+    if (wearTuneEls.helmz && typeof s.helmPz === "number") wearTuneEls.helmz.value = String(s.helmPz);
+    if (wearTuneEls.helmrx && typeof s.helmRx === "number") wearTuneEls.helmrx.value = String(s.helmRx);
+    if (wearTuneEls.helmry && typeof s.helmRy === "number") wearTuneEls.helmry.value = String(s.helmRy);
+    if (wearTuneEls.helmrz && typeof s.helmRz === "number") wearTuneEls.helmrz.value = String(s.helmRz);
+    if (wearTuneEls.armor && typeof s.armorInflate === "number") wearTuneEls.armor.value = String(s.armorInflate);
+    if (wearTuneEls.pants && typeof s.pantsInflate === "number") wearTuneEls.pants.value = String(s.pantsInflate);
+    if (wearTuneEls.boots && typeof s.bootsInflate === "number") wearTuneEls.boots.value = String(s.bootsInflate);
+    if (wearTuneEls.sneaker && typeof s.sneakerScale === "number") wearTuneEls.sneaker.value = String(s.sneakerScale);
   }
 } catch {
   /* ignore */
 }
 for (const el of [
-  bootTuneEls.y0,
-  bootTuneEls.y1,
-  bootTuneEls.zPad,
-  bootTuneEls.pitch,
-  bootTuneEls.toeLen,
-  bootTuneEls.toePad,
+  wearTuneEls.helm,
+  wearTuneEls.helmx,
+  wearTuneEls.helmy,
+  wearTuneEls.helmz,
+  wearTuneEls.helmrx,
+  wearTuneEls.helmry,
+  wearTuneEls.helmrz,
+  wearTuneEls.armor,
+  wearTuneEls.pants,
+  wearTuneEls.boots,
+  wearTuneEls.sneaker,
 ]) {
-  el?.addEventListener("input", applyBootTuneFromUi);
+  el?.addEventListener("input", applyWearTuneFromUi);
 }
-applyBootTuneFromUi();
+applyWearTuneFromUi();
+
 document.getElementById("boot-style-btns")?.addEventListener("click", (ev) => {
   const t = (ev.target as HTMLElement).closest("button[data-boot]") as HTMLButtonElement | null;
   if (!t?.dataset.boot) return;
@@ -527,7 +578,7 @@ document.getElementById("boot-style-btns")?.addEventListener("click", (ev) => {
       rebuild: typeof rebuild;
       setTestBoots: typeof setTestBoots;
       setTestShield: typeof setTestShield;
-      setBootDetailTune: typeof setBootDetailTune;
+      setWearTune: typeof setWearTune;
       dumpWeaponGrips: typeof dumpWeaponGrips;
       dumpShieldGrip: typeof dumpShieldGrip;
       getShieldGrip: typeof getShieldGrip;
@@ -548,7 +599,7 @@ document.getElementById("boot-style-btns")?.addEventListener("click", (ev) => {
   rebuild,
   setTestBoots,
   setTestShield,
-  setBootDetailTune,
+  setWearTune,
   dumpWeaponGrips,
   dumpShieldGrip,
   getShieldGrip,
@@ -795,7 +846,7 @@ document.getElementById("ui")!.addEventListener("click", (e) => {
   const sub = btn.dataset.sub;
   const weapons = ["sword", "dagger", "axe", "smallAxe", "bow", "crossbow", "throw", "club"];
   if (!weapons.includes(kind)) twoHandStance = false;
-  else twoHandStance = kind === "bow" || kind === "crossbow" || (kind === "sword" && sub === "wide");
+  else twoHandStance = kind === "bow" || kind === "crossbow";
   if (twoHandStance) equipment.offhand = null;
   const item = makeItem(kind, sub);
   if (kind === "daggerOff" || item.equipSlot === "offhand") equipment.offhand = item;

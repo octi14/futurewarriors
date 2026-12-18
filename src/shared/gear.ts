@@ -522,8 +522,8 @@ export function createHelmetItem(seed: number, rarityIn?: Rarity): ItemInstance 
     seed,
     style,
     material,
-    dome: 0.16 + r() * 0.14,
-    brim: 0.02 + r() * 0.06,
+    dome: 0.28 + r() * 0.22,
+    brim: 0.03 + r() * 0.08,
     metalHue: r(),
     rarity,
   };
@@ -966,12 +966,14 @@ export function createAxeItem(seed: number, small = false, twoHand?: boolean, ra
   if (!picked) return null;
   const headStyle = picked.item;
   const rarity = picked.rarity;
-  const want2h = !small && (twoHand ?? headStyle === "double");
+  // Casi todas 1H; solo ~8% de dobles (o flag explícito) salen 2H.
+  const want2h =
+    !small && (twoHand === true || (twoHand !== false && headStyle === "double" && r() < 0.08));
   const params: AxeParams = {
     seed,
     headStyle,
     headSize: small ? 0.1 + r() * 0.1 : want2h ? 0.36 + r() * 0.16 : 0.16 + r() * 0.12,
-    haftLength: small ? 0.32 + r() * 0.22 : want2h ? 1.05 + r() * 0.45 : 0.5 + r() * 0.18,
+    haftLength: small ? 0.32 + r() * 0.22 : want2h ? 1.2 + r() * 0.35 : 0.48 + r() * 0.28,
     metalHue: r(),
     rarity,
   };

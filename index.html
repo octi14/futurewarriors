@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%232a1c10'/%3E%3Cpath d='M8 22 L16 8 L24 22 Z' fill='%23c4a574'/%3E%3C/svg%3E" />
     <title>Future Warriors — Fase 0</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -625,6 +626,22 @@
         cursor: pointer;
       }
       #spawn-andes-btn:active { background: rgba(90, 58, 28, 0.95); }
+      #region-wrap {
+        pointer-events: auto;
+        position: absolute; top: max(12px, env(safe-area-inset-top)); left: max(182px, calc(env(safe-area-inset-left) + 170px));
+        z-index: 6;
+      }
+      #region-select {
+        min-height: 44px; max-width: min(42vw, 160px);
+        padding: 0 8px;
+        border-radius: 4px;
+        border: 1px solid rgba(196,165,116,.55);
+        background: rgba(42,28,16,.92);
+        color: #e8dcc4;
+        font: 700 12px/1.2 system-ui, sans-serif;
+        cursor: pointer;
+      }
+      #fp-cam-btn { left: max(350px, calc(env(safe-area-inset-left) + 340px)) !important; }
       #compass {
         position: absolute;
         top: max(10px, env(safe-area-inset-top));
@@ -780,6 +797,7 @@
         display: none; position: absolute; inset: 0; z-index: 28;
         align-items: center; justify-content: center;
         padding: 16px; background: rgba(8, 6, 4, 0.72);
+        pointer-events: auto;
       }
       #travel-confirm.show { display: flex; }
       #travel-confirm .tc-card {
@@ -876,6 +894,27 @@
         text-align: center;
         text-shadow: 0 1px 2px #000;
       }
+      #fp-cam-panel {
+        pointer-events: auto;
+        position: absolute;
+        top: max(60px, calc(env(safe-area-inset-top) + 52px));
+        left: max(8px, env(safe-area-inset-left));
+        z-index: 8;
+        width: min(220px, calc(100vw - 16px));
+        max-height: min(52vh, 360px);
+        overflow: auto;
+        padding: 8px 10px 10px;
+        border-radius: 6px;
+        border: 1px solid rgba(196, 165, 116, 0.45);
+        background: rgba(18, 12, 8, 0.92);
+        color: #e8dcc4;
+        font: 12px/1.3 system-ui, sans-serif;
+      }
+      #fp-cam-panel .lbl { font-weight: 700; margin-bottom: 6px; letter-spacing: 0.04em; text-transform: uppercase; font-size: 10px; opacity: 0.75; }
+      #fp-cam-panel label { display: block; margin: 4px 0; }
+      #fp-cam-panel input[type=range] { width: 100%; }
+      #fp-cam-panel .hint { opacity: 0.65; font-size: 11px; margin-top: 6px; word-break: break-all; }
+      #fp-cam-panel.hidden { display: none; }
       @media (max-width: 520px) {
         #help { display: none; }
       }
@@ -888,6 +927,27 @@
         text-align: center;
       }
       #toast.show { opacity: 1; }
+      #taxi-speedo {
+        position: absolute; left: 12px; bottom: 14px;
+        min-width: 88px; padding: 10px 12px 8px;
+        border-radius: 6px; pointer-events: none;
+        background: rgba(12, 10, 8, 0.72);
+        border: 1px solid rgba(200, 170, 90, 0.35);
+        font-variant-numeric: tabular-nums;
+        display: none;
+      }
+      #taxi-speedo.on { display: block; }
+      #taxi-speedo .spd {
+        font-size: clamp(22px, 5.5vw, 30px); font-weight: 700;
+        color: #f0d878; letter-spacing: 0.02em; line-height: 1;
+      }
+      #taxi-speedo .unit {
+        margin-top: 2px; font-size: 11px; opacity: 0.65; color: #cbb896;
+      }
+      #taxi-speedo .cam {
+        margin-top: 6px; font-size: 10px; opacity: 0.5; text-transform: uppercase;
+        letter-spacing: 0.06em;
+      }
       #floaters { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
       .dmg {
         position: absolute; transform: translate(-50%, -50%);
@@ -905,7 +965,6 @@
   <body class="login">
     <div id="app">
       <div id="login" aria-label="Login">
-        <h1>Future Warriors</h1>
         <p id="login-hint">Entrá con tu cuenta</p>
         <div id="login-mode" role="group" aria-label="Modo">
           <button type="button" id="login-tab-in" aria-pressed="true">Entrar</button>
@@ -921,7 +980,6 @@
         <div id="login-error" role="alert"></div>
       </div>
       <div id="boot" aria-live="polite">
-        <h1>Future Warriors</h1>
         <p>Cargando mundo…</p>
         <div id="boot-bar"><i></i></div>
       </div>
@@ -929,6 +987,23 @@
         <button type="button" id="view-btn" aria-pressed="false" aria-label="Primera persona">1ª</button>
         <button type="button" id="torch-btn" aria-pressed="false" aria-label="Linterna">🔦</button>
         <button type="button" id="spawn-andes-btn" aria-label="Spawn fijo Andes">Andes</button>
+        <label id="region-wrap" aria-label="Región bakeada">
+          <select id="region-select" title="Cambiar región bakeada">
+            <option value="pilot">SS costa</option>
+          </select>
+        </label>
+        <button type="button" id="fp-cam-btn" aria-pressed="false" aria-label="Ajuste cámara 1ª" style="pointer-events:auto;position:absolute;top:max(12px,env(safe-area-inset-top));left:max(182px,calc(env(safe-area-inset-left)+170px));z-index:6;min-width:44px;min-height:44px;padding:0 10px;border-radius:4px;border:1px solid rgba(196,165,116,.55);background:rgba(42,28,16,.9);color:#e8dcc4;font:700 13px/1 Cinzel,Palatino,serif;cursor:pointer">Cam</button>
+        <div id="fp-cam-panel" class="hidden" aria-label="TEMP cámara 1ª">
+          <div class="lbl">Cámara 1ª (TEMP)</div>
+          <label>eyeH <input type="range" id="fp-eyeh" min="0.8" max="1.9" step="0.01" value="1.58" /></label>
+          <label>eyeCrouch <input type="range" id="fp-eyec" min="0.4" max="1.4" step="0.01" value="0.95" /></label>
+          <label>eyeFwd <input type="range" id="fp-eyefwd" min="-0.15" max="0.25" step="0.005" value="0.06" /></label>
+          <label>fov <input type="range" id="fp-fov" min="45" max="100" step="1" value="72" /></label>
+          <label>near <input type="range" id="fp-near" min="0.02" max="0.2" step="0.005" value="0.045" /></label>
+          <label>pitch0 <input type="range" id="fp-pitch0" min="-0.8" max="0.4" step="0.01" value="-0.28" /></label>
+          <label>bob <input type="range" id="fp-bob" min="0" max="0.04" step="0.001" value="0.007" /></label>
+          <div class="hint" id="fp-cam-readout">eyeH 1.58 · fov 72</div>
+        </div>
         <div id="compass" aria-label="Brújula">
           <div id="compass-ring"></div>
           <div id="compass-rose">
@@ -980,7 +1055,8 @@
           <div><b>C</b> personaje / stats</div>
           <div><b>Shift+click</b> tirar ítem</div>
           <div><b>E</b> loot · halo aeropuerto / puerto (2🪙)</div>
-          <div><b>T</b> modo taxi → aeropuerto (100🪙) · Esc cancela</div>
+          <div><b>T</b> taxi auto → aeropuerto (100🪙) · Esc cancela</div>
+          <div><b>Y</b> conducir taxi · WASD · <b>F</b> puertas · <b>V</b> chase/hood/cockpit · Esc</div>
           <div><b>L</b> o 🔦 linterna</div>
           <div><b>M</b> o click en mapa · planisferio</div>
           <div><b>V</b> o <b>1ª</b> primera persona</div>
@@ -1016,6 +1092,11 @@
               <button type="button" id="tc-go">Confirmar</button>
             </div>
           </div>
+        </div>
+        <div id="taxi-speedo" aria-live="polite">
+          <div class="spd">0</div>
+          <div class="unit">km/h</div>
+          <div class="cam">chase</div>
         </div>
         <div id="toast" class="panel"></div>
         <div id="tooltip"></div>

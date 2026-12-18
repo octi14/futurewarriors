@@ -14,14 +14,16 @@ import type { HeroHandle } from "./loadHero";
 import {
   buildItemMesh,
   buildWornBeltMesh,
-  cloneFixedSneaker,
+  cloneFixedBoot,
   disposeObject3D,
 } from "./itemMesh";
+import { bootVisual } from "../shared/presets";
 import {
   buildSkinnedArmor,
   buildSkinnedBoots,
   buildSkinnedGloves,
   buildSkinnedPants,
+  wearTune,
 } from "./skinnedGear";
 
 export type EquipMeshes = {
@@ -126,6 +128,7 @@ const bakedGrips: Record<string, WeaponGripTune> = {
   "throw:shuriken": { x: -0.4, y: 0.265, z: -0.055, rx: 0, ry: -1.57, rz: 0, s: 2.22 },
   "throw:slingshot": { x: -0.11, y: 0.4, z: -0.1, rx: 1.67, ry: 2.19, rz: -1.51, s: 3.34 },
   "throw:tearGas": { x: -0.11, y: 0.45, z: -0.1, rx: 1.33, ry: 2.19, rz: -0.99, s: 3.8 },
+  "throw:throwingAxe": { x: 0.16, y: 0.32, z: -0.1, rx: 3.14, ry: -3.12, rz: -1.47, s: 2.4 },
   "throw:throwingDagger": { x: 0.075, y: 0.265, z: -0.17, rx: 0, ry: 1.82, rz: 1.67, s: 5.68 },
   "club:aerosol": { x: 0.225, y: 0.395, z: -0.035, rx: 2.55, ry: -4.19, rz: -2.36, s: 3.8 },
   "club:anchor": { x: -1.265, y: 0.36, z: -0.1, rx: 3.14, ry: -1.78, rz: -1.47, s: 1.15 },
@@ -162,6 +165,7 @@ const bakedGrips: Record<string, WeaponGripTune> = {
   "club:rake": { x: -0.035, y: 0.32, z: -0.055, rx: 2.63, ry: 1.55, rz: -2.24, s: 2.29 },
   "club:rollingPin": { x: -0.035, y: 0.265, z: -0.1, rx: 3.14, ry: 1.27, rz: -0.31, s: 3.1 },
   "club:scissors": { x: -0.11, y: 0.4, z: -0.055, rx: 0.09, ry: 1.51, rz: 1.39, s: 1.88 },
+  "club:selfie": { x: -0.145, y: 0.265, z: -0.055, rx: 3.14, ry: 1.55, rz: -1.47, s: 2.6 },
   "club:shovel": { x: -0.145, y: 0.1, z: -0.17, rx: -0.76, ry: 2.1, rz: 1.67, s: 2.02 },
   "club:skateboard": { x: -0.035, y: 0.21, z: -0.11, rx: 3.15, ry: 1.55, rz: 1.33, s: 2.51 },
   "club:stick": { x: 0.16, y: 0.36, z: -0.1, rx: 3.14, ry: 1.55, rz: -1.47, s: 3.08 },
@@ -174,6 +178,7 @@ const bakedGrips: Record<string, WeaponGripTune> = {
 const liveGrips: Record<string, WeaponGripTune> = {};
 
 export function weaponOffsetKey(w: ItemInstance): WeaponOffsetKey {
+  if (w.kind === "club") return "axe";
   if (w.kind === "axe") {
     const haft = (w.params as { haftLength?: number }).haftLength ?? 0.6;
     return haft < 0.545 ? "smallAxe" : "axe";
@@ -368,12 +373,13 @@ export function attachEquippedVisuals(
     mesh.rotation.set(g.rx, g.ry, g.rz);
     mesh.scale.setScalar(g.s);
     next.offhand = replaceGripChild(hero.offhandGrip, meshes.offhand, mesh);
-  } else if (o && (o.kind === "sword" || o.kind === "axe" || o.kind === "throw")) {
+  } else if (o && (o.kind === "sword" || o.kind === "axe" || o.kind === "throw" || o.kind === "club")) {
     const mesh = buildItemMesh(o, { lights: true });
-    mesh.scale.setScalar(o.kind === "throw" ? 2.4 : 1.05);
-    // PalmL espeja: punta al frente = Ry(+90). Hacha: Rx antes, el mango nace en +Y.
-    mesh.position.set(offhandHandOffset.x, offhandHandOffset.y, offhandHandOffset.z);
-    mesh.rotation.set(o.kind === "axe" ? -Math.PI / 2 : 0, Math.PI / 2, 0);
+    const g = getWeaponGrip(weaponGripId(o));
+    // Palma izq: espejo de la empuñadura principal (+ offset offhand).
+    mesh.scale.setScalar(g.s);
+    mesh.position.set(-g.x + offhandHandOffset.x, g.y + offhandHandOffset.y * 0.15, g.z);
+    mesh.rotation.set(g.rx, -g.ry + Math.PI, -g.rz);
     next.offhand = replaceGripChild(hero.offhandGrip, meshes.offhand, mesh);
   } else {
     next.offhand = replaceGripChild(hero.offhandGrip, meshes.offhand, new THREE.Group());
@@ -382,23 +388,31 @@ export function attachEquippedVisuals(
   // CASCO
   if (h?.kind === "helmet") {
     const mesh = buildItemMesh(h, { lights: true });
-    mesh.scale.setScalar(1.35);
-    mesh.position.set(0, 0.1, 0.02);
-    mesh.rotation.set(0, 0, 0);
+    mesh.scale.setScalar(wearTune.helmScale);
+    mesh.position.set(wearTune.helmPx, wearTune.helmY, wearTune.helmPz);
+    mesh.rotation.set(wearTune.helmRx, wearTune.helmRy, wearTune.helmRz);
     next.helmet = replaceGripChild(hero.headGrip, meshes.helmet, mesh);
   } else {
     next.helmet = replaceGripChild(hero.headGrip, meshes.helmet, new THREE.Group());
   }
 
-  // ARMADURA / BOTAS / GUANTES → skinnedLayer (misma deformación que el body)
-  if (a?.kind === "armor" && hero.bodySkins.length) {
-    next.armor = replaceGripChild(
-      hero.skinnedLayer,
-      meshes.armor,
-      buildSkinnedArmor(hero.bodySkins, a.params as ArmorParams),
-    );
-  } else {
-    next.armor = replaceGripChild(hero.skinnedLayer, meshes.armor, new THREE.Group());
+  // ARMADURA → skinned (GLB rígido en torso no calza el body; kits detallados = siguiente paso)
+  {
+    if (meshes.armor.parent === hero.torsoGrip) {
+      hero.torsoGrip.remove(meshes.armor);
+      disposeObject3D(meshes.armor);
+      meshes.armor = new THREE.Group();
+      hero.skinnedLayer.add(meshes.armor);
+    }
+    if (a?.kind === "armor" && hero.bodySkins.length) {
+      next.armor = replaceGripChild(
+        hero.skinnedLayer,
+        meshes.armor,
+        buildSkinnedArmor(hero.bodySkins, a.params as ArmorParams),
+      );
+    } else {
+      next.armor = replaceGripChild(hero.skinnedLayer, meshes.armor, new THREE.Group());
+    }
   }
 
   // CINTURÓN (sigue en hueso Abdomen; anillo rígido OK)
@@ -412,22 +426,36 @@ export function attachEquippedVisuals(
     next.belt = replaceGripChild(hero.beltGrip, meshes.belt, new THREE.Group());
   }
 
-  if (pants?.kind === "pants" && hero.bodySkins.length) {
-    next.pants = replaceGripChild(
-      hero.skinnedLayer,
-      meshes.pants,
-      buildSkinnedPants(hero.bodySkins, pants.params as PantsParams),
-    );
-  } else {
-    next.pants = replaceGripChild(hero.skinnedLayer, meshes.pants, new THREE.Group());
+  {
+    if (meshes.pants.parent === hero.beltGrip) {
+      hero.beltGrip.remove(meshes.pants);
+      disposeObject3D(meshes.pants);
+      meshes.pants = new THREE.Group();
+      hero.skinnedLayer.add(meshes.pants);
+    }
+    if (pants?.kind === "pants" && hero.bodySkins.length) {
+      next.pants = replaceGripChild(
+        hero.skinnedLayer,
+        meshes.pants,
+        buildSkinnedPants(hero.bodySkins, pants.params as PantsParams),
+      );
+    } else {
+      next.pants = replaceGripChild(hero.skinnedLayer, meshes.pants, new THREE.Group());
+    }
   }
 
   {
     const bootParams = b?.kind === "boots" ? (b.params as BootsParams) : null;
-    const useRigidSneaker = bootParams?.style === "sneaker";
-    const rigidL = useRigidSneaker ? cloneFixedSneaker(bootParams!, true) : null;
-    const rigidR = useRigidSneaker ? cloneFixedSneaker(bootParams!, false) : null;
-    // Limpiar el parent anterior (skinned ↔ bootGrip) al cambiar de modo.
+    // GLB rígido en bootGrip: canvas/sneaker/sport/sandal (sin fix_yup) + crocs (fix_yup).
+    const bootStyle = bootParams ? bootVisual(bootParams.style) : "";
+    const canvasFrame =
+      bootStyle === "canvas" ||
+      bootStyle === "sneaker" ||
+      bootStyle === "sport" ||
+      bootStyle === "sandal";
+    const useRigid = canvasFrame || bootStyle === "crocs";
+    const rigidL = useRigid ? cloneFixedBoot(bootParams!, true) : null;
+    const rigidR = useRigid ? cloneFixedBoot(bootParams!, false) : null;
     const prevLParent = meshes.bootL.parent as THREE.Object3D | null;
     const prevRParent = meshes.bootR.parent as THREE.Object3D | null;
     if (rigidL && rigidR) {
@@ -438,6 +466,17 @@ export function attachEquippedVisuals(
       if (prevRParent === hero.skinnedLayer) {
         hero.skinnedLayer.remove(meshes.bootR);
         disposeObject3D(meshes.bootR);
+      }
+      const snk = wearTune.sneakerScale * (canvasFrame ? wearTune.canvasScale : 1);
+      rigidL.scale.multiplyScalar(snk);
+      rigidR.scale.multiplyScalar(snk);
+      if (canvasFrame) {
+        const liftY = bootStyle === "sandal" ? wearTune.sandalPy : 0;
+        const liftZ = bootStyle === "sandal" ? wearTune.sandalPz : 0;
+        rigidL.position.set(wearTune.canvasPx, wearTune.canvasPy + liftY, wearTune.canvasPz + liftZ);
+        rigidR.position.set(wearTune.canvasPx, wearTune.canvasPy + liftY, wearTune.canvasPz + liftZ);
+        rigidL.rotation.set(wearTune.canvasRx, wearTune.canvasRy, wearTune.canvasRz);
+        rigidR.rotation.set(wearTune.canvasRx, wearTune.canvasRy, wearTune.canvasRz);
       }
       next.bootL = replaceGripChild(hero.bootGripL, meshes.bootL.parent === hero.bootGripL ? meshes.bootL : new THREE.Group(), rigidL);
       next.bootR = replaceGripChild(hero.bootGripR, meshes.bootR.parent === hero.bootGripR ? meshes.bootR : new THREE.Group(), rigidR);

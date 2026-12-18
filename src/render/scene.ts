@@ -5,10 +5,20 @@ import { biomeTint } from "../shared/biome";
 import { ELEMENT_COLORS } from "../shared/elements";
 import {
   ensureOsmUrban,
-  getUrbanRoads,
+  urbanContentReady,
   urbanCoverage,
   urbanEpochId,
+  walkHeight,
 } from "../shared/osmUrban";
+import { createRoadMeshes } from "./roadMeshes";
+import { landCoverEpoch, requestLandCoverAround } from "../shared/landCover";
+import {
+  clearBakePool,
+  isBaked,
+  markBaked,
+  MASK_CELL_HALF,
+  terrainTileKey,
+} from "../shared/bakePool";
 import { AP_HALO, hubsWithin, loadTransportHubs } from "../shared/transport";
 import type { PeerPos } from "../shared/api";
 import type { CombatAnimKind } from "../shared/types";
@@ -23,15 +33,18 @@ import {
   terrainDirty,
   waterProximity,
 } from "../shared/worldTerrain";
+import { getBakedRegion, loadBakedRegion, isBakedWorldActive } from "../shared/bakedTerrain";
+import { mountBakedWorld, type BakedWorldHandle } from "./bakedWorld";
 import { createTerrainLod } from "./terrainLod";
 import { tickWaterAudio } from "./waterAudio";
+import { stopTaxiAudio, tickTaxiAudio, unlockTaxiAudio } from "./taxiAudio";
+import { createTaxiRig, type TaxiRig } from "./taxiRig";
 import { moonDir, raDecToHoriz, sunDir } from "../shared/solar";
 import { STAR_CATALOG } from "../shared/starCatalog";
 import type { WorldState } from "../sim/world";
 import {
   AI_CORPSE_TIME,
   AI_DEATH_ANIM,
-  getCombatWeaponStats,
   getHitDamageBreakdown,
   isTwoHanded,
   SLASH_DURATION,
@@ -65,7 +78,10 @@ export type RenderHandles = {
   isFirstPerson: () => boolean;
   addPitch: (delta: number) => void;
   pitch: () => number;
+  setFpCamTune: (partial: Record<string, number>) => Record<string, number>;
+  getFpCamTune: () => Record<string, number>;
   setPeers: (peers: PeerPos[]) => void;
+  isContentReady: () => boolean;
 };
 
 /** Caída al suelo con rebote corto. startY → groundY. */
@@ -87,6 +103,7 @@ function dropFallY(age: number, startY: number, groundY: number): { y: number; a
 }
 
 export async function createRenderer(container: HTMLElement, _mapSize = 180): Promise<RenderHandles> {
+  let bakedWorld: BakedWorldHandle | null = null;
   await loadTransportHubs();
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x7aa0c8);
@@ -105,6 +122,40 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   let fpGroundReady = false;
   let bodyYaw = 0;
   let bodyYawReady = false;
+  /** TEMP: sliders cámara 1ª — bakear y borrar UI. */
+  const fpCamTune = {
+    eyeH: 1.58,
+    eyeCrouch: 0.95,
+    eyeFwd: 0.06,
+    fov: 72,
+    near: 0.045,
+    pitch0: -0.28,
+    bob: 0.007,
+  };
+  try {
+    const raw = localStorage.getItem("fw.fpCamTune");
+    if (raw) Object.assign(fpCamTune, JSON.parse(raw) as Partial<typeof fpCamTune>);
+  } catch {
+    /* ignore */
+  }
+  function applyFpCamProjection(): void {
+    if (!firstPerson) return;
+    camera.fov = fpCamTune.fov;
+    camera.near = fpCamTune.near;
+    camera.updateProjectionMatrix();
+  }
+  function setFpCamTune(partial: Partial<typeof fpCamTune>): typeof fpCamTune {
+    const pitchChanged = partial.pitch0 != null && partial.pitch0 !== fpCamTune.pitch0;
+    Object.assign(fpCamTune, partial);
+    try {
+      localStorage.setItem("fw.fpCamTune", JSON.stringify(fpCamTune));
+    } catch {
+      /* ignore */
+    }
+    applyFpCamProjection();
+    if (firstPerson && pitchChanged) fpPitch = fpCamTune.pitch0;
+    return { ...fpCamTune };
+  }
   function lerpAng(a: number, b: number, t: number): number {
     let d = b - a;
     while (d > Math.PI) d -= Math.PI * 2;
@@ -118,9 +169,9 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       fpGroundReady = false;
     }
     firstPerson = on;
-    fpPitch = on ? -0.28 : -0.12;
-    camera.fov = on ? 72 : 58;
-    camera.near = on ? 0.045 : 0.18;
+    fpPitch = on ? fpCamTune.pitch0 : -0.12;
+    camera.fov = on ? fpCamTune.fov : 58;
+    camera.near = on ? fpCamTune.near : 0.18;
     camera.far = 900000;
     camera.updateProjectionMatrix();
     hero.setFps(on);
@@ -300,13 +351,23 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     fogNow.copy(fogNight).lerp(fogDay, day);
     scene.background = fogNow;
     (scene.fog as THREE.Fog).color.copy(fogNow);
+    const bakedOn = !!bakedWorld || isBakedWorldActive();
+    if (bakedOn && scene.fog instanceof THREE.Fog) {
+      // 1:1: niebla usable; de noche no apagar el mundo.
+      const half = getBakedRegion()?.half ?? 2200;
+      scene.fog.near = 160 + day * 40;
+      scene.fog.far = Math.max(2800, half * 1.5);
+      if (day < 0.25) fogNow.lerp(fogDay, 0.35);
+      scene.background = fogNow;
+      scene.fog.color.copy(fogNow);
+    }
     skyDome.position.set(px, 0, pz);
     skyU.sunPosition.value.set(s.x, Math.max(-0.35, s.y), s.z);
     skyU.rayleigh.value = 0.25 + day * 1.15;
     skyU.turbidity.value = 1.4 + day * 3.2 + dusk * 4;
-    renderer.toneMappingExposure = 0.55 + day * 0.55;
-    scene.environmentIntensity = 0.22 + day * 0.45;
-    hemi.intensity = 0.45 + day * 0.5;
+    renderer.toneMappingExposure = bakedOn ? 0.9 + day * 0.35 : 0.55 + day * 0.55;
+    scene.environmentIntensity = bakedOn ? 0.45 + day * 0.35 : 0.22 + day * 0.45;
+    hemi.intensity = bakedOn ? 0.7 + day * 0.35 : 0.45 + day * 0.5;
     hemi.color.set(day > 0.3 ? 0xcbb892 : 0x8a9ab8);
     sun.intensity = 0.12 + day * 1.1;
     sun.color.set(elDeg < 8 ? 0xff8a3a : 0xffe2a8);
@@ -564,8 +625,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     }
   };
   let paintBusy = false;
-  let roadsNeedRedrape = false;
-  let beginPaintGround = (_ox: number, _oz: number) => {};
+  let beginPaintGround = (_ox: number, _oz: number, _soft = false) => {};
   let tickPaintGround = () => {};
 
   const makeMatTex = (
@@ -639,6 +699,62 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   const texDirt = makeMatTex("dirt");
   const texTundra = makeMatTex("tundra");
 
+  const asphaltTex = (() => {
+    const W = 1024;
+    const H = 256;
+    const c = document.createElement("canvas");
+    c.width = W;
+    c.height = H;
+    const ctx = c.getContext("2d")!;
+    // Asfalto oscuro denso (no “pintura” gris).
+    ctx.fillStyle = "#1a1c1f";
+    ctx.fillRect(0, 0, W, H);
+    for (let i = 0; i < 28000; i++) {
+      const n = 8 + Math.random() * 28;
+      ctx.fillStyle = `rgb(${n},${n},${n + 3})`;
+      ctx.fillRect(Math.random() * W, Math.random() * H, 1 + Math.random() * 1.8, 1);
+    }
+    for (let i = 0; i < 900; i++) {
+      const n = 28 + Math.random() * 22;
+      ctx.fillStyle = `rgba(${n},${n - 1},${n + 2},0.4)`;
+      ctx.fillRect(Math.random() * W, Math.random() * H, 2 + Math.random() * 5, 1);
+    }
+    // Micro-áridos claros.
+    for (let i = 0; i < 6000; i++) {
+      const n = 50 + Math.random() * 40;
+      ctx.fillStyle = `rgba(${n},${n - 2},${n - 4},0.55)`;
+      ctx.fillRect(Math.random() * W, Math.random() * H, 1, 1);
+    }
+    const t = new THREE.CanvasTexture(c);
+    t.wrapS = THREE.RepeatWrapping;
+    t.wrapT = THREE.RepeatWrapping;
+    t.anisotropy = Math.min(16, renderer.capabilities.getMaxAnisotropy());
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.generateMipmaps = true;
+    t.minFilter = THREE.LinearMipmapLinearFilter;
+    t.magFilter = THREE.LinearFilter;
+    return t;
+  })();
+
+  // 3×3 en UN atlas (1 sampler) — MeshStandard + mats ya comen casi todo el límite de 16.
+  const ROAD_MASK_RES = 512;
+  const ROAD_MASK_HALF = MASK_CELL_HALF;
+  const ATLAS_N = 3;
+  const ATLAS_SIZE = ROAD_MASK_RES * ATLAS_N;
+  const atlasData = new Uint8Array(ATLAS_SIZE * ATLAS_SIZE * 4);
+  const roadAtlasTex = new THREE.DataTexture(atlasData, ATLAS_SIZE, ATLAS_SIZE, THREE.RGBAFormat);
+  roadAtlasTex.magFilter = THREE.LinearFilter;
+  roadAtlasTex.minFilter = THREE.LinearFilter;
+  roadAtlasTex.wrapS = roadAtlasTex.wrapT = THREE.ClampToEdgeWrapping;
+  roadAtlasTex.flipY = false;
+  roadAtlasTex.colorSpace = THREE.NoColorSpace;
+  roadAtlasTex.needsUpdate = true;
+  const uRoadAtlas = { value: roadAtlasTex };
+  const uRoadBoxes = Array.from({ length: 9 }, () => ({
+    value: new THREE.Vector4(0, 0, ROAD_MASK_HALF, 0),
+  }));
+  const slotKeys = Array.from({ length: 9 }, () => "");
+
   const groundMat = new THREE.MeshStandardMaterial({
     map: satTex,
     vertexColors: true,
@@ -653,12 +769,19 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     sh.uniforms.uTexSnow = { value: texSnow };
     sh.uniforms.uTexDirt = { value: texDirt };
     sh.uniforms.uTexTundra = { value: texTundra };
+    sh.uniforms.uTexAsphalt = { value: asphaltTex };
+    sh.uniforms.uRoadAtlas = uRoadAtlas;
+    for (let i = 0; i < 9; i++) sh.uniforms[`uRB${i}`] = uRoadBoxes[i]!;
     sh.vertexShader = sh.vertexShader
       .replace(
         "#include <common>",
         `#include <common>
         attribute float elev;
         attribute float road;
+        attribute vec4 lcA;
+        attribute vec3 lcB;
+        varying vec4 vLcA;
+        varying vec3 vLcB;
         varying vec3 vWorldPosFW;
         varying vec3 vWorldNFW;
         varying float vElevFW;
@@ -667,6 +790,8 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       .replace(
         "#include <worldpos_vertex>",
         `#include <worldpos_vertex>
+        vLcA = lcA;
+        vLcB = lcB;
         vWorldPosFW = worldPosition.xyz;
         vWorldNFW = normalize(mat3(modelMatrix) * normal);
         vElevFW = elev;
@@ -676,6 +801,8 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       .replace(
         "#include <common>",
         `#include <common>
+        varying vec4 vLcA;
+        varying vec3 vLcB;
         varying vec3 vWorldPosFW;
         varying vec3 vWorldNFW;
         varying float vElevFW;
@@ -686,6 +813,34 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         uniform sampler2D uTexSnow;
         uniform sampler2D uTexDirt;
         uniform sampler2D uTexTundra;
+        uniform sampler2D uTexAsphalt;
+        uniform sampler2D uRoadAtlas;
+        uniform vec4 uRB0; uniform vec4 uRB1; uniform vec4 uRB2;
+        uniform vec4 uRB3; uniform vec4 uRB4; uniform vec4 uRB5;
+        uniform vec4 uRB6; uniform vec4 uRB7; uniform vec4 uRB8;
+        vec4 rmPick(vec4 best, vec4 box, vec2 wp, float slot){
+          if (box.w < 0.5) return best;
+          vec2 uv = (wp - box.xy) / (box.z * 2.0) + 0.5;
+          if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0) return best;
+          float col = mod(slot, 3.0);
+          float row = floor(slot / 3.0);
+          vec2 aUv = (vec2(col, row) + clamp(uv, 0.001, 0.999)) / 3.0;
+          vec4 t = texture2D(uRoadAtlas, aUv);
+          return t.r > best.r ? t : best;
+        }
+        vec4 sampleRoadMask(vec2 wp){
+          vec4 best = vec4(0.0);
+          best = rmPick(best, uRB0, wp, 0.0);
+          best = rmPick(best, uRB1, wp, 1.0);
+          best = rmPick(best, uRB2, wp, 2.0);
+          best = rmPick(best, uRB3, wp, 3.0);
+          best = rmPick(best, uRB4, wp, 4.0);
+          best = rmPick(best, uRB5, wp, 5.0);
+          best = rmPick(best, uRB6, wp, 6.0);
+          best = rmPick(best, uRB7, wp, 7.0);
+          best = rmPick(best, uRB8, wp, 8.0);
+          return best;
+        }
         float fwHash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453123); }
         float fwNoise(vec2 p){
           vec2 i = floor(p), f = fract(p);
@@ -713,6 +868,19 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         float dirt = max(0.0, 1.0 - max(max(snow, rock), max(max(sand, grass), tundra)));
         float sumW = snow + rock + sand + grass + dirt + tundra + 1e-5;
         snow /= sumW; rock /= sumW; sand /= sumW; grass /= sumW; dirt /= sumW; tundra /= sumW;
+        // WorldCover (clase real) + pendiente → roca, altura → nieve; reemplaza la heurística satelital.
+        float lcOk = clamp(vLcB.z, 0.0, 1.0);
+        if (lcOk > 0.001) {
+          float rS = smoothstep(0.16, 0.5, slope);
+          float sE = smoothstep(2800.0, 4200.0, elevM);
+          float keep = (1.0 - rS) * (1.0 - sE);
+          float lG = vLcA.x * keep, lR = vLcA.y * keep + rS * (1.0 - sE), lS = vLcA.z * keep;
+          float lN = vLcA.w * keep + sE, lD = vLcB.x * keep, lT = vLcB.y * keep;
+          float lSum = lG + lR + lS + lN + lD + lT + 1e-5;
+          grass = mix(grass, lG / lSum, lcOk); rock = mix(rock, lR / lSum, lcOk);
+          sand = mix(sand, lS / lSum, lcOk); snow = mix(snow, lN / lSum, lcOk);
+          dirt = mix(dirt, lD / lSum, lcOk); tundra = mix(tundra, lT / lSum, lcOk);
+        }
         vec2 uvW = vWorldPosFW.xz * 0.11;
         vec2 uvF = vWorldPosFW.xz * 0.31;
         vec3 mGrass = texture2D(uTexGrass, uvW).rgb * 0.65 + texture2D(uTexGrass, uvF).rgb * 0.35;
@@ -724,14 +892,9 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         vec3 mats = mSnow * snow + mRock * rock + mSand * sand + mGrass * grass + mDirt * dirt + mTundra * tundra;
         float macro = 0.92 + (fwNoise(vWorldPosFW.xz * 0.04) - 0.5) * 0.14;
         // Materiales dominan; satélite solo da variación regional suave.
-        diffuseColor.rgb = mix(sat * 0.85, mats, 0.88) * macro;
-        // Huella de carretera (attribute road) — visible sobre sat/mats.
-        float rd = clamp(vRoadFW, 0.0, 1.0);
-        if (rd > 0.05) {
-          vec3 track = mix(vec3(0.45, 0.36, 0.24), vec3(0.22, 0.22, 0.24), smoothstep(0.35, 0.95, rd));
-          float edge = smoothstep(0.05, 0.55, rd);
-          diffuseColor.rgb = mix(diffuseColor.rgb, track, edge * 0.92);
-        }`,
+        diffuseColor.rgb = mix(sat * 0.85, mats, mix(0.88, 1.0, lcOk)) * macro;
+        // Pavimento: anillo 3×3 hi-res + fallback por vértice en tramos largos/lejanos.
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.36, 0.33, 0.28), clamp(vRoadFW, 0.0, 1.0) * 0.6);`,
       )
       .replace(
         "#include <roughnessmap_fragment>",
@@ -746,7 +909,9 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         float dirtFW = max(0.0, 1.0 - max(max(snowFW, rockFW), max(max(sandFW, grassFW), tundraFW)));
         float sumFW = snowFW + rockFW + sandFW + grassFW + dirtFW + tundraFW + 1e-5;
         snowFW/=sumFW; rockFW/=sumFW; sandFW/=sumFW; grassFW/=sumFW; dirtFW/=sumFW; tundraFW/=sumFW;
-        roughnessFactor = clamp(snowFW * 0.72 + rockFW * 0.95 + sandFW * 0.86 + grassFW * 0.98 + dirtFW * 0.9 + tundraFW * 0.94, 0.05, 1.0);`,
+        roughnessFactor = clamp(snowFW * 0.72 + rockFW * 0.95 + sandFW * 0.86 + grassFW * 0.98 + dirtFW * 0.9 + tundraFW * 0.94, 0.05, 1.0);
+        float rdR = max(clamp(vRoadFW, 0.0, 1.0) * 0.35, sampleRoadMask(vWorldPosFW.xz).r);
+        if (rdR > 0.02) roughnessFactor = mix(roughnessFactor, 0.78, smoothstep(0.02, 0.12, rdR));`
       )
       .replace(
         "#include <normal_fragment_begin>",
@@ -852,149 +1017,93 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         vec3 N = gerstN(normalize(vN), fl, 5.2, 0.028, 1.1 + current, t);
         vec3 V = normalize(uCam - vWPos);
         vec3 L = normalize(uSun);
-        vec3 R = reflect(-V, N);
         float ndv = max(dot(N, V), 0.001);
         float F = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
-        float deep = smoothstep(0.6, 16.0, meters);
-        vec3 shoal = vec3(0.12, 0.28, 0.24);
-        vec3 river = vec3(0.04, 0.11, 0.12);
-        vec3 abyss = vec3(0.01, 0.03, 0.06);
-        vec3 absorb = mix(shoal, mix(river, abyss, smoothstep(3.0, 18.0, meters)), smoothstep(0.4, 8.0, meters));
-        vec3 col = absorb * (0.22 + 0.55 * exp(-meters * 0.18));
-        col = mix(col, mix(uSky * 0.18, uSky * 0.62, max(R.y, 0.0)), F * mix(0.28, 0.55, deep));
-        col += absorb * pow(max(dot(N, L), 0.0) * 0.5 + 0.5, 2.0) * 0.1;
+        vec3 deepC = vec3(0.02, 0.08, 0.12);
+        vec3 shoal = vec3(0.08, 0.22, 0.22);
+        float near = smoothstep(40.0, 4.0, length(uCam.xz - vWPos.xz));
+        float shallow = smoothstep(2.5, 0.3, meters);
+        vec3 col = mix(deepC, shoal, max(near * 0.55, shallow * 0.6));
+        col = mix(col, mix(uSky * 0.25, uSky * 0.7, max(reflect(-V, N).y, 0.0)), F * 0.55);
         vec3 H = normalize(L + V);
-        float nh = max(dot(N, H), 0.0);
-        col += pow(nh, mix(90.0, 280.0, deep)) * vec3(0.85, 0.92, 0.95) * (0.18 + F * 0.45);
-        float foam = clamp(smoothstep(1.2, 0.15, meters) * 0.75 + smoothstep(0.72, 0.98, vCrest) * 0.22, 0.0, 1.0);
-        foam *= 0.5 + 0.5 * sin(dot(vWPos.xz, fl) * 6.0 - t * (2.4 + current));
-        col = mix(col, vec3(0.62, 0.7, 0.68), foam * 0.5);
-        float alpha = mix(0.45, 0.82, deep);
-        alpha = mix(alpha, 0.35 + F * 0.4, 0.55);
-        gl_FragColor = vec4(col, mix(alpha, 0.92, foam * 0.4));
+        col += pow(max(dot(N, H), 0.0), 180.0) * vec3(0.9, 0.95, 1.0) * 0.35;
+        gl_FragColor = vec4(col, mix(0.72, 0.88, F));
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
         #include <fog_fragment>
       }
     `,
   });
   const terrainLod = createTerrainLod(scene, groundMat, waterMat);
-  beginPaintGround = (ox: number, oz: number) => {
+  let terrainOx = 0;
+  let terrainOz = 0;
+  let paintSoft = false;
+  let pendingTerrainKey = "";
+  let pendingTerrainOx = 0;
+  let pendingTerrainOz = 0;
+  {
+    const env = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env;
+    const preferLive = env?.VITE_WORLD_MODE !== "baked";
+    if (!preferLive) {
+      const wid =
+        env?.VITE_WORLD_ID ||
+        (typeof localStorage !== "undefined" ? localStorage.getItem("fw.world.id") : null) ||
+        "donostia";
+      const reg = getBakedRegion() ?? (await loadBakedRegion(wid));
+      if (reg) {
+        bakedWorld = mountBakedWorld(scene, reg);
+        terrainLod.group.visible = false;
+        // Cámara / sol pensados para metros 1:1
+        camera.near = 0.12;
+        camera.far = Math.max(8000, reg.half * 4);
+        camera.updateProjectionMatrix();
+        console.info(
+          `[world] baked “${reg.manifest.id}” scale=${reg.manifest.worldScale} half=${reg.half}`,
+        );
+      }
+    }
+  }
+  beginPaintGround = (ox: number, oz: number, soft = false) => {
+    if (bakedWorld) return;
+    const key = terrainTileKey(ox, oz);
+    if (!soft && isBaked(key)) {
+      terrainLod.setOrigin(ox, oz);
+      return;
+    }
+    if (soft && isBaked(key)) return; // soft nunca rehornea tile ya hecho
     ensureOsmWater(ox, oz, TILE);
-    prefetchTerrain(ox, oz, 1200);
+    if (!soft) prefetchTerrain(ox, oz, 1200);
     ensureSat(ox, oz);
     terrainLod.setSatBox(satBox);
     terrainLod.setOrigin(ox, oz);
     terrainLod.beginPaint(ox, oz);
     paintBusy = true;
+    paintSoft = soft;
+    pendingTerrainKey = soft ? "" : key;
+    pendingTerrainOx = ox;
+    pendingTerrainOz = oz;
   };
   tickPaintGround = () => {
-    if (!paintBusy) return;
-    const still = terrainLod.tickPaint(14_000);
-    if (paintBusy && !still) roadsNeedRedrape = true;
+    if (bakedWorld || !paintBusy) return;
+    const still = terrainLod.tickPaint(paintSoft ? 6_000 : 10_000);
     paintBusy = still;
-  };
-  beginPaintGround(0, 0);
-  // Solo el anillo cercano en boot; el resto se pinta en sync() para no congelar.
-  for (let i = 0; i < 8 && paintBusy; i++) tickPaintGround();
-
-  // BasicMaterial: no se vuelven negras por normales/luz al drapear.
-  const roadMat = new THREE.MeshBasicMaterial({
-    color: 0x8a6e4a,
-    transparent: true,
-    opacity: 0.88,
-    depthWrite: true,
-    polygonOffset: true,
-    polygonOffsetFactor: -4,
-    polygonOffsetUnits: -4,
-  });
-  const roadMatPaved = new THREE.MeshBasicMaterial({
-    color: 0x4a4e54,
-    transparent: true,
-    opacity: 0.9,
-    depthWrite: true,
-    polygonOffset: true,
-    polygonOffsetFactor: -4,
-    polygonOffsetUnits: -4,
-  });
-  const roadGroup = new THREE.Group();
-  scene.add(roadGroup);
-  let lastUrbanEpoch = -1;
-  let lastRoadDrapeAt = 0;
-
-  const buildRoadRibbon = (
-    pts: { x: number; z: number }[],
-    width: number,
-    bridge = false,
-  ): THREE.BufferGeometry | null => {
-    if (pts.length < 2) return null;
-    const half = width * 0.5;
-    const pos: number[] = [];
-    const idx: number[] = [];
-    let vi = 0;
-    // Puentes: deck continuo elevado (suave) por encima del agua/valle.
-    let deckY = -Infinity;
-    if (bridge) {
-      for (const p of pts) {
-        const th = sampleTerrain(p.x, p.z);
-        const base = th.water ? th.surface : th.h;
-        deckY = Math.max(deckY, base + (th.water ? 2.8 : 1.15));
-      }
-      if (!Number.isFinite(deckY)) deckY = 2;
-    }
-    for (let i = 0; i < pts.length; i++) {
-      const p = pts[i]!;
-      const prev = pts[Math.max(0, i - 1)]!;
-      const next = pts[Math.min(pts.length - 1, i + 1)]!;
-      let tx = next.x - prev.x;
-      let tz = next.z - prev.z;
-      const len = Math.hypot(tx, tz) || 1;
-      tx /= len;
-      tz /= len;
-      const nx = -tz;
-      const nz = tx;
-      const th = sampleTerrain(p.x, p.z);
-      const ground = (th.water ? th.surface : th.h) + 0.18;
-      const y = bridge ? Math.max(deckY, ground + 0.9) : ground;
-      pos.push(p.x + nx * half, y, p.z + nz * half);
-      pos.push(p.x - nx * half, y, p.z - nz * half);
-      if (i > 0) {
-        const a = vi - 2;
-        idx.push(a, a + 1, vi, a + 1, vi + 1, vi);
-      }
-      vi += 2;
-    }
-    if (vi < 4) return null;
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
-    geo.setIndex(idx);
-    geo.computeVertexNormals();
-    return geo;
-  };
-
-  const syncUrbanMeshes = (force = false) => {
-    const ep = urbanEpochId();
-    const now = performance.now();
-    const epochChanged = ep !== lastUrbanEpoch;
-    if (!force && !epochChanged && !roadsNeedRedrape && now - lastRoadDrapeAt < 1800) return;
-    if (!getUrbanRoads().length && !epochChanged && !force) return;
-    lastUrbanEpoch = ep;
-    lastRoadDrapeAt = now;
-    roadsNeedRedrape = false;
-    while (roadGroup.children.length) {
-      const c = roadGroup.children[0]!;
-      roadGroup.remove(c);
-      if (c instanceof THREE.Mesh) c.geometry.dispose();
-    }
-    for (const r of getUrbanRoads()) {
-      const geo = buildRoadRibbon(r.pts, r.width, !!r.bridge);
-      if (!geo) continue;
-      const mat = r.kind === "motorway" || r.kind === "trunk" ? roadMatPaved : roadMat;
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.receiveShadow = true;
-      mesh.renderOrder = 3;
-      mesh.frustumCulled = false;
-      roadGroup.add(mesh);
+    if (!still && pendingTerrainKey) {
+      markBaked("terrain", pendingTerrainOx, pendingTerrainOz, pendingTerrainKey);
+      pendingTerrainKey = "";
     }
   };
+  if (!bakedWorld) {
+    beginPaintGround(0, 0, false);
+    for (let i = 0; i < 8 && paintBusy; i++) tickPaintGround();
+  }
+
+  let lastUrbanEpoch = urbanEpochId();
+  const roadMeshes = createRoadMeshes(scene);
+  let pendingTerrainPaint = false;
+  let lastLcEpoch = landCoverEpoch();
+  let lcRepaintAt = 0;
+  let settlePx = 0;
+  let settlePz = 0;
 
   // Cascadas (partículas) + cuevas locales
   const cascadeGroup = new THREE.Group();
@@ -1101,9 +1210,6 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       attr.needsUpdate = true;
     }
   };
-
-  let terrainOx = 0;
-  let terrainOz = 0;
 
   const rockMat = new THREE.MeshStandardMaterial({ color: 0x6a655c, roughness: 0.95, metalness: 0.05 });
   const woodMat = new THREE.MeshLambertMaterial({ color: 0x4a3018 });
@@ -1548,55 +1654,13 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     });
     return g;
   }
-  const taxiBodyMat = new THREE.MeshStandardMaterial({ color: 0xe8b820, roughness: 0.55, metalness: 0.15 });
-  const taxiDarkMat = new THREE.MeshStandardMaterial({ color: 0x1a1a1a, roughness: 0.7 });
-  const taxiGlassMat = new THREE.MeshStandardMaterial({
-    color: 0x88c8e8,
-    roughness: 0.25,
-    metalness: 0.2,
-    transparent: true,
-    opacity: 0.75,
-  });
-  function makeTaxiMesh(): THREE.Group {
-    const g = new THREE.Group();
-    const body = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.55, 3.4), taxiBodyMat);
-    body.position.y = 0.55;
-    const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.55, 0.55, 1.6), taxiGlassMat);
-    cabin.position.set(0, 1.05, -0.15);
-    const roof = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.18, 0.7), taxiBodyMat);
-    roof.position.set(0, 1.42, -0.1);
-    const sign = new THREE.Mesh(
-      new THREE.BoxGeometry(0.55, 0.22, 0.35),
-      new THREE.MeshStandardMaterial({ color: 0x111111, emissive: 0xffaa00, emissiveIntensity: 0.7 }),
-    );
-    sign.position.set(0, 1.58, -0.1);
-    for (const [x, z] of [
-      [-0.7, 1.1],
-      [0.7, 1.1],
-      [-0.7, -1.1],
-      [0.7, -1.1],
-    ] as const) {
-      const w = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 0.22, 8), taxiDarkMat);
-      w.rotation.z = Math.PI / 2;
-      w.position.set(x, 0.28, z);
-      g.add(w);
-    }
-    g.add(body, cabin, roof, sign);
-    g.traverse((o) => {
-      if (o instanceof THREE.Mesh) {
-        o.castShadow = true;
-        o.receiveShadow = true;
-      }
-    });
-    return g;
-  }
   const hubMeshes = new Map<string, THREE.Object3D>();
 
   const playerMesh = new THREE.Group();
   scene.add(playerMesh);
-  const playerTaxi = makeTaxiMesh();
+  const taxiRig: TaxiRig = await createTaxiRig();
+  const playerTaxi = taxiRig.root;
   playerTaxi.visible = false;
-  playerTaxi.rotation.y = Math.PI;
   playerMesh.add(playerTaxi);
 
   await preloadFixedWeapons();
@@ -1664,23 +1728,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   let equipMeshes: EquipMeshes = emptyEquipMeshes();
   mountEquipMeshes(hero, equipMeshes);
 
-  const swingMat = new THREE.MeshBasicMaterial({
-    color: 0xe8dcc8,
-    transparent: true,
-    opacity: 0.18,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-  });
-  const swingMesh = new THREE.Mesh(
-    new THREE.CircleGeometry(1.05, 18, Math.PI / 2 - 0.45, 0.9),
-    swingMat,
-  );
-  swingMesh.rotation.x = -Math.PI / 2;
-  swingMesh.position.set(0, 0.7, 0.12);
-  swingMesh.visible = false;
-  playerMesh.add(swingMesh);
-
-  // FX elemental en el arco de corte
+  // FX elemental en el golpe (sin arco de rango)
   const elemParts: { mesh: THREE.Mesh; life: number; vx: number; vy: number; vz: number }[] = [];
   const elemGeo = new THREE.SphereGeometry(0.05, 6, 6);
   function spawnElemBurst(color: number, count: number): void {
@@ -1822,7 +1870,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     lastSync = now;
 
     const p = world.player;
-    const groundY = sampleTerrain(p.pos.x, p.pos.y).h;
+    const groundY = walkHeight(p.pos.x, p.pos.y);
     playerMesh.position.x = p.pos.x;
     playerMesh.position.y = groundY + p.height + (p.crouching ? -0.32 : 0);
     playerMesh.position.z = p.pos.y;
@@ -1847,27 +1895,58 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     waterMat.uniforms.uCam.value.copy(camera.position);
     tickWaterAudio(p.alive ? waterProximity(p.pos.x, p.pos.y) : 0);
     applySun(p.pos.x, p.pos.y);
-    const ox = Math.round(p.pos.x / 420) * 420;
-    const oz = Math.round(p.pos.y / 420) * 420;
-    const moved = (p.pos.x - scatterX) ** 2 + (p.pos.y - scatterZ) ** 2 > 1600;
-    ensureOsmUrban(p.pos.x, p.pos.y);
-    const urbanFresh = urbanEpochId() !== lastUrbanEpoch;
-    if (ox !== terrainOx || oz !== terrainOz || terrainDirty() || (urbanFresh && !paintBusy)) {
-      terrainOx = ox;
-      terrainOz = oz;
-      beginPaintGround(ox, oz);
-      if (urbanFresh) roadsNeedRedrape = true;
-    } else if (moved && !paintBusy && performance.now() - lastScatterAt > 1800) {
-      scatterAround(p.pos.x, p.pos.y);
+    const ox = Math.round(p.pos.x / 720) * 720;
+    const oz = Math.round(p.pos.y / 720) * 720;
+    settlePx = p.pos.x;
+    settlePz = p.pos.y;
+    if (bakedWorld) {
+      bakedWorld.tick(dt, camera, world.time);
+    } else {
+      ensureOsmUrban(p.pos.x, p.pos.y);
+      roadMeshes.update();
+      const ep = urbanEpochId();
+      if (ep !== lastUrbanEpoch) {
+        lastUrbanEpoch = ep;
+        clearBakePool();
+        pendingTerrainKey = "";
+        pendingTerrainPaint = true;
+        atlasData.fill(0);
+        roadAtlasTex.needsUpdate = true;
+        for (let i = 0; i < 9; i++) slotKeys[i] = "";
+        for (const b of uRoadBoxes) b.value.w = 0;
+      }
+      const originChanged = ox !== terrainOx || oz !== terrainOz;
+      void terrainDirty();
+      if (originChanged) {
+        terrainOx = ox;
+        terrainOz = oz;
+        if (!isBaked(terrainTileKey(ox, oz))) pendingTerrainPaint = true;
+        else terrainLod.setOrigin(ox, oz);
+      }
+      if (pendingTerrainPaint && !paintBusy) {
+        pendingTerrainPaint = false;
+        beginPaintGround(terrainOx, terrainOz, false);
+      }
+      {
+        const ll = gameToLatLon(p.pos.x, p.pos.y);
+        requestLandCoverAround(ll.lat, ll.lon, 1);
+        const lce = landCoverEpoch();
+        const now = performance.now();
+        if (lce !== lastLcEpoch && !paintBusy && now >= lcRepaintAt) {
+          lastLcEpoch = lce;
+          lcRepaintAt = now + 1500;
+          terrainLod.beginPaint(terrainOx, terrainOz);
+          paintBusy = true;
+          paintSoft = true;
+          pendingTerrainKey = "";
+        }
+      }
+      tickPaintGround();
+
+      tickSat(p.pos.x, p.pos.y);
+      syncTerrainFeatures(p.pos.x, p.pos.y);
+      tickCascades(dt);
     }
-    tickPaintGround();
-    if (!paintBusy && (moved || performance.now() - lastScatterAt > 2200)) {
-      scatterAround(p.pos.x, p.pos.y);
-    }
-    tickSat(p.pos.x, p.pos.y);
-    syncUrbanMeshes(urbanFresh || roadsNeedRedrape);
-    syncTerrainFeatures(p.pos.x, p.pos.y);
-    tickCascades(dt);
 
     syncEquippedVisuals(world);
 
@@ -1875,34 +1954,15 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     if (swinging) {
       const u = 1 - Math.min(1, p.attackSwing / Math.max(0.05, world.attackSwingMax || SLASH_DURATION));
       hero.applyCombat(u, world.combatAnim, false, world.slashVariant);
-      const showArc =
-        world.combatAnim === "slash" ||
-        world.combatAnim === "dualR" ||
-        world.combatAnim === "dualL" ||
-        world.combatAnim === "twohand";
       const cut = u > 0.2 && u < 0.58;
-      const mid = cut ? 1 : 0.15;
-      const arcT = Math.min(1, Math.max(0, (u - 0.18) / 0.42));
-      swingMesh.visible = showArc && u > 0.16 && u < 0.72;
       const trailEl = getHitDamageBreakdown(world).trailElement;
-      swingMat.color.setHex(trailEl ? ELEMENT_COLORS[trailEl] : 0xe8dcc8);
-      swingMat.opacity = 0.04 + mid * (trailEl ? 0.55 : 0.2) * Math.sin(arcT * Math.PI);
-      // Escala del arco ≈ alcance real del golpe (stats.reach)
-      const hitReach = Math.max(0.55, getCombatWeaponStats(world).reach);
-      swingMesh.scale.setScalar(hitReach * ((trailEl ? 1.05 : 0.92) + arcT * 0.12));
-      const v = world.slashVariant % 4;
-      const baseZ = v === 1 ? 0.55 : v === 2 ? -0.1 : -0.55;
-      const sweep = v === 1 ? -1.15 : v === 2 ? 0.35 : 1.2;
-      swingMesh.rotation.z = baseZ + arcT * sweep;
       if (trailEl && cut && !lastElemBurst) {
         spawnElemBurst(ELEMENT_COLORS[trailEl], 7);
         lastElemBurst = true;
       }
       if (!cut) lastElemBurst = false;
-      // Sin sacudida en especial (evita salto de cámara); normal muy suave
       if (u > 0.28 && u < 0.42 && world.chargeKind === "none") shake = 0.045;
     } else {
-      swingMesh.visible = false;
       lastElemBurst = false;
     }
     for (let i = elemParts.length - 1; i >= 0; i--) {
@@ -1924,7 +1984,6 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     const spraySub = (wpn?.kind === "club" ? (wpn.params as { subtype?: string }).subtype : "") ?? "";
     const spraying =
       swinging && (spraySub === "torch" || spraySub === "insecticide" || spraySub === "aerosol");
-    if (spraying) swingMesh.visible = false;
     setWeaponJet(hero.handGrip, spraying, now * 0.001);
     if (spraying && Math.random() < 0.55) {
       spawnElemBurst(
@@ -1958,26 +2017,57 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       locFwd,
       locStrafe,
       p.height > 0.06,
+      world.attackSwingMax || SLASH_DURATION,
     );
     tickHangChains(playerMesh, dt);
 
     shake = Math.max(0, shake - dt * 2.8);
-    if (firstPerson && p.alive) {
-      // Ojo estable (no hueso animado): el head bone tiembla con walk/combat.
+    const taxiCam = world.taxi?.cam;
+    const inTaxiCam = !!world.taxi;
+    const fx = -Math.sin(p.facing);
+    const fz = -Math.cos(p.facing);
+    if (taxiCam === "hood" && p.alive) {
+      // Cámara sobre el capó, mirando al frente (auto visible).
       if (!fpGroundReady) {
         fpGroundY = groundY;
         fpGroundReady = true;
       } else {
         fpGroundY += (groundY - fpGroundY) * (1 - Math.exp(-14 * dt));
       }
-      const eyeH = p.crouching ? 0.95 : 1.58;
-      const bob = p.moving ? Math.sin(p.walkPhase * 2) * (p.running ? 0.012 : 0.007) : 0;
-      const fx = -Math.sin(p.facing);
-      const fz = -Math.cos(p.facing);
+      const bob = p.moving ? Math.sin(p.walkPhase * 2) * 0.018 : 0;
       _fpTarget.set(
-        p.pos.x + fx * 0.06,
+        p.pos.x + fx * 1.55,
+        fpGroundY + p.height + 1.05 + bob + (world.taxi?.bodyPitch ?? 0) * 0.4,
+        p.pos.y + fz * 1.55,
+      );
+      if (snapFirstPerson) {
+        _fpEye.copy(_fpTarget);
+        snapFirstPerson = false;
+      } else {
+        _fpEye.lerp(_fpTarget, 1 - Math.exp(-18 * dt));
+      }
+      camera.position.copy(_fpEye);
+      camera.lookAt(
+        _fpEye.x + fx * 12,
+        _fpEye.y - 0.15 + Math.sin(fpPitch) * 2.5,
+        _fpEye.z + fz * 12,
+      );
+    } else if ((firstPerson || taxiCam === "cockpit") && p.alive) {
+      if (!fpGroundReady) {
+        fpGroundY = groundY;
+        fpGroundReady = true;
+      } else {
+        fpGroundY += (groundY - fpGroundY) * (1 - Math.exp(-14 * dt));
+      }
+      const taxiCockpit = taxiCam === "cockpit";
+      const eyeH = taxiCockpit ? 1.12 : p.crouching ? fpCamTune.eyeCrouch : fpCamTune.eyeH;
+      const bobAmt = taxiCockpit ? 0.012 : fpCamTune.bob;
+      const bob = p.moving ? Math.sin(p.walkPhase * 2) * (p.running ? bobAmt * 1.7 : bobAmt) : 0;
+      const eyeFwd = taxiCockpit ? 0.42 : fpCamTune.eyeFwd;
+      _fpTarget.set(
+        p.pos.x + fx * eyeFwd,
         fpGroundY + p.height + eyeH + bob,
-        p.pos.y + fz * 0.06,
+        p.pos.y + fz * eyeFwd,
       );
       if (snapFirstPerson) {
         _fpEye.copy(_fpTarget);
@@ -1989,23 +2079,20 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       const sp = Math.sin(fpPitch);
       camera.position.copy(_fpEye);
       if (shake > 0.002) {
-        // Shake suave y determinista (sin Math.random por frame).
         const t = performance.now() * 0.001;
         camera.position.x += Math.sin(t * 38) * shake * 0.12;
         camera.position.y += Math.cos(t * 31) * shake * 0.08;
       }
       camera.lookAt(_fpEye.x + fx * cp, _fpEye.y + sp, _fpEye.z + fz * cp);
     } else {
-      const fx = -Math.sin(p.facing);
-      const fz = -Math.cos(p.facing);
       const cp = Math.cos(fpPitch);
       const sp = Math.sin(fpPitch);
-      const dist = 3.15;
-      const hy = groundY + p.height * 0.78;
-      _tpLook.set(p.pos.x + fx * 0.55, hy + 0.22, p.pos.y + fz * 0.55);
+      const dist = taxiCam === "chase" ? 6.4 : 3.15;
+      const hy = groundY + p.height * (inTaxiCam ? 1.05 : 0.78);
+      _tpLook.set(p.pos.x + fx * 1.1, hy + (inTaxiCam ? 0.55 : 0.22), p.pos.y + fz * 1.1);
       _tpPos.set(
         p.pos.x - fx * dist * cp,
-        hy - sp * dist + 0.35,
+        hy - sp * dist + (inTaxiCam ? 1.15 : 0.35),
         p.pos.y - fz * dist * cp,
       );
       if (_tpPos.y < groundY + 0.45) _tpPos.y = groundY + 0.45;
@@ -2047,7 +2134,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
       const body = ensureAi(ai.id, biomeTint(ai.biome ?? "plains"));
       body.root.visible = true;
       body.root.position.x = ai.pos.x;
-      body.root.position.y = sampleTerrain(ai.pos.x, ai.pos.y).h;
+      body.root.position.y = walkHeight(ai.pos.x, ai.pos.y);
       body.root.position.z = ai.pos.y;
       body.root.rotation.y = ai.facing + Math.PI;
       const swingU = ai.alive && ai.attackSwing > 0 ? 1 - ai.attackSwing / AI_SWING : 0;
@@ -2101,7 +2188,7 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
         const { moving, running, spd } = tickNetSmooth(vis.smooth, now, dt);
         if (vis.attackSwing > 0) vis.attackSwing = Math.max(0, vis.attackSwing - dt);
         const swinging = vis.attackSwing > 0 && !vis.blocking;
-        const gh = sampleTerrain(vis.smooth.x, vis.smooth.z).h;
+        const gh = walkHeight(vis.smooth.x, vis.smooth.z);
         vis.hero.root.visible = true;
         vis.hero.root.position.set(vis.smooth.x, gh, vis.smooth.z);
         vis.hero.root.rotation.y = vis.smooth.yaw;
@@ -2120,6 +2207,10 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
           vis.blocking ? "block" : vis.combatAnim,
           vis.blocking,
           Math.max(0.55, Math.min(1.35, spd / 3.1 || (running ? 1.15 : 0.85))),
+          1,
+          0,
+          false,
+          vis.attackSwingMax,
         );
         const eq = asEquipment(peer.equipment);
         const key = equipKey(eq);
@@ -2232,11 +2323,30 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     }
 
     const inTaxi = !!world.taxi;
+    const taxiCockpit = world.taxi?.cam === "cockpit";
     playerTaxi.visible = inTaxi;
+    // Hood deja el auto visible; cockpit oculta el mesh cercano.
+    taxiRig.setCockpit(!!taxiCockpit);
     hero.root.visible = !inTaxi;
+    if (inTaxi && world.taxi) {
+      unlockTaxiAudio();
+      taxiRig.tick(
+        dt,
+        world.taxi.speed,
+        world.taxi.steer,
+        world.taxi.doorsOpen,
+        world.taxi.bodyRoll,
+        world.taxi.bodyPitch,
+      );
+      tickTaxiAudio(true, world.taxi.rpm, Math.max(0, world.taxi.throttle));
+    } else {
+      stopTaxiAudio();
+    }
 
-    const nearHubs = hubsWithin(p.pos.x, p.pos.y, AP_FULL_R);
-    const farAirports = hubsWithin(p.pos.x, p.pos.y, AP_BEACON_R).filter((n) => n.hub.kind === "airport");
+    // Un solo barrido de hubs (antes 2× hubsWithin ≈ 16k latLon/frame).
+    const allHubsNear = hubsWithin(p.pos.x, p.pos.y, AP_BEACON_R);
+    const nearHubs = allHubsNear.filter((n) => n.d <= AP_FULL_R);
+    const farAirports = allHubsNear.filter((n) => n.hub.kind === "airport" && n.d > AP_FULL_R);
     const hubIds = new Set<string>();
     const farIds = new Set<string>();
     const tSec = performance.now() * 0.001;
@@ -2358,15 +2468,38 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
   }
 
   function dispose(): void {
-    for (const t of [texGrass, texRock, texSand, texSnow, texDirt, texTundra, satTex, cascadeTex]) t.dispose();
+    taxiRig.dispose();
+    stopTaxiAudio();
+    for (const t of [
+      texGrass,
+      texRock,
+      texSand,
+      texSnow,
+      texDirt,
+      texTundra,
+      asphaltTex,
+      roadAtlasTex,
+      satTex,
+      cascadeTex,
+    ])
+      t.dispose();
     groundMat.dispose();
-    roadMat.dispose();
-    roadMatPaved.dispose();
     cascadeMat.dispose();
     caveRockMat.dispose();
+    bakedWorld?.dispose();
     terrainLod.dispose();
     renderer.dispose();
     renderer.domElement.remove();
+  }
+
+  /** Pavimento horneado + hubs cercanos (edificios AP/puerto) listos. */
+  function isContentReady(): boolean {
+    if (bakedWorld?.ready || isBakedWorldActive()) return true;
+    if (!urbanContentReady()) return false;
+    for (const n of hubsWithin(settlePx, settlePz, AP_FULL_R)) {
+      if (!hubMeshes.has(n.hub.id)) return false;
+    }
+    return true;
   }
 
   resize();
@@ -2387,6 +2520,9 @@ export async function createRenderer(container: HTMLElement, _mapSize = 180): Pr
     isFirstPerson: () => firstPerson,
     addPitch,
     pitch: () => fpPitch,
+    setFpCamTune,
+    getFpCamTune: () => ({ ...fpCamTune }),
     setPeers,
+    isContentReady,
   };
 }

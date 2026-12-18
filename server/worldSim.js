@@ -1,6 +1,11 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { classifyBiome, elevCached, isWaterElev, prefetchElev } from "./elevCache.js";
 
 const WORLD_SCALE = 1 / 15;
+/** Misma escala que el cliente 3D: la caja AP_SAFE está en esas unidades. */
+const CLIENT_WORLD_SCALE = 1 / 8;
 const M_PER_DEG = 111_320;
 const BUG_COUNT = 5;
 const AI_SPAWN_MIN = 16;
@@ -13,6 +18,56 @@ const AI_CORPSE = 3.2;
 const LOOT_TTL_CORPSE = 60;
 const LOOT_TTL_PLAYER = 30;
 const MAX_TICK = 0.25;
+/** Zona sin bichos (layout aeropuerto cliente). */
+const AP_SAFE = { minX: -52, maxX: 52, minZ: -14, maxZ: 40 };
+
+const __dir = dirname(fileURLToPath(import.meta.url));
+let airportHubs = [];
+try {
+  const raw = JSON.parse(readFileSync(join(__dir, "../public/data/transportHubs.json"), "utf8"));
+  airportHubs = (raw.hubs || []).filter((h) => h.kind === "airport");
+} catch {
+  airportHubs = [];
+}
+
+/** Caja segura en coords de juego del cliente (lat/lon → east/north → * CLIENT_WORLD_SCALE). */
+function inAirportSafeLatLon(lat, lon) {
+  for (const h of airportHubs) {
+    const east = (lon - h.lon) * M_PER_DEG * cosLat(h.lat);
+    const north = (lat - h.lat) * M_PER_DEG;
+    const lx = east * CLIENT_WORLD_SCALE;
+    const lz = -north * CLIENT_WORLD_SCALE;
+    if (lx >= AP_SAFE.minX && lx <= AP_SAFE.maxX && lz >= AP_SAFE.minZ && lz <= AP_SAFE.maxZ) {
+      return h;
+    }
+  }
+  return null;
+}
+
+function pushOutAirportLatLon(lat, lon) {
+  const h = inAirportSafeLatLon(lat, lon);
+  if (!h) return { lat, lon };
+  const east = (lon - h.lon) * M_PER_DEG * cosLat(h.lat);
+  const north = (lat - h.lat) * M_PER_DEG;
+  let lx = east * CLIENT_WORLD_SCALE;
+  let lz = -north * CLIENT_WORLD_SCALE;
+  const dl = lx - AP_SAFE.minX;
+  const dr = AP_SAFE.maxX - lx;
+  const db = lz - AP_SAFE.minZ;
+  const dt = AP_SAFE.maxZ - lz;
+  const m = Math.min(dl, dr, db, dt);
+  const pad = 0.8;
+  if (m === dl) lx = AP_SAFE.minX - pad;
+  else if (m === dr) lx = AP_SAFE.maxX + pad;
+  else if (m === db) lz = AP_SAFE.minZ - pad;
+  else lz = AP_SAFE.maxZ + pad;
+  const east2 = lx / CLIENT_WORLD_SCALE;
+  const north2 = -lz / CLIENT_WORLD_SCALE;
+  return {
+    lat: h.lat + north2 / M_PER_DEG,
+    lon: h.lon + east2 / (M_PER_DEG * cosLat(h.lat)),
+  };
+}
 
 function cosLat(lat) {
   return Math.max(0.15, Math.cos((lat * Math.PI) / 180));
@@ -105,6 +160,7 @@ function spawnNear(players, oLat, oLon, ais = []) {
     const ll = toLatLon(x, z, oLat, oLon);
     const elev = elevCached(ll.lat, ll.lon);
     if (isWaterElev(elev)) continue;
+    if (inAirportSafeLatLon(ll.lat, ll.lon)) continue;
     let nearOk = false;
     let tooClose = false;
     for (const p of players) {
@@ -286,7 +342,15 @@ export function tickSharedWorld(doc, players, now = Date.now()) {
       const step = (ai.speed || 2) * dt * (preyPlayer || preyAi ? 1 : 0.55);
       const nx = ag.x + (tx / d) * step;
       const nz = ag.z + (tz / d) * step;
-      const ll = toLatLon(nx, nz, oLat, oLon);
+      let ll = toLatLon(nx, nz, oLat, oLon);
+      if (inAirportSafeLatLon(ll.lat, ll.lon)) {
+        // No entrar: si ya está adentro, se expulsa al final del tick.
+        if (!inAirportSafeLatLon(ai.lat, ai.lon)) {
+          ai.moving = false;
+          continue;
+        }
+        ll = pushOutAirportLatLon(ll.lat, ll.lon);
+      }
       ai.lat = ll.lat;
       ai.lon = ll.lon;
       ai.walkPhase = (ai.walkPhase || 0) + (step / 0.72) * Math.PI;
@@ -354,6 +418,15 @@ export function tickSharedWorld(doc, players, now = Date.now()) {
         b.lon = bl.lon;
       }
     }
+  }
+
+  // Expulsar bichos de aeropuertos (caja geográfica = layout 3D cliente).
+  for (const ai of w.ais) {
+    if (!ai.alive || ai.role === "hunter") continue;
+    if (!inAirportSafeLatLon(ai.lat, ai.lon)) continue;
+    const out = pushOutAirportLatLon(ai.lat, ai.lon);
+    ai.lat = out.lat;
+    ai.lon = out.lon;
   }
 
   for (const drop of w.loot) {

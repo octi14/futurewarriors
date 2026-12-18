@@ -153,6 +153,8 @@ const FIXED_SHIELD_H: Record<ShieldParams["shape"], number> = {
 const fixedClubSrc = new Map<string, THREE.Group>();
 const fixedShieldSrc = new Map<string, THREE.Group>();
 const fixedBootSrc = new Map<string, THREE.Group>();
+const fixedArmorSrc = new Map<string, THREE.Group>();
+const fixedPantsSrc = new Map<string, THREE.Group>();
 const fixedHelmetSrc = new Map<string, THREE.Group>();
 const extraMaps = new Map<string, THREE.Texture>();
 const corrosionCache = new Map<number, THREE.CanvasTexture>();
@@ -161,6 +163,18 @@ const HELMET_STYLES: HelmetParams["style"][] = [
   "construction", "riot", "pilot", "nasal", "full", "barbute", "sallet", "great", "horned", "kettle",
   "morion", "bascinet", "coif", "crown", "bucket", "swat", "gasmask", "nasa", "f1", "earmuffs",
   "ballcap", "diving", "football", "mask", "chef", "tophat", "mortar",
+];
+const BOOT_GLB_STYLES: BootsParams["style"][] = [
+  "sneaker", "canvas", "sport", "military", "combat", "trail", "greaves", "plate", "sandal",
+  "loafer", "oxford", "riding", "dress", "work", "ski", "crocs", "cleats",
+];
+const ARMOR_GLB_STYLES: ArmorParams["style"][] = [
+  "plate", "cuirass", "vest", "hoodie", "jacket", "leatherJacket", "chain", "scale", "swat",
+  "padded", "brigandine",
+];
+const PANTS_GLB_STYLES: PantsParams["style"][] = [
+  "jeans", "cargo", "leather", "plated", "armored", "jogger", "shorts", "fatigues", "kilt",
+  "chaps", "breeches", "football", "cloth",
 ];
 
 export async function preloadFixedWeapons(): Promise<void> {
@@ -196,18 +210,46 @@ export async function preloadFixedWeapons(): Promise<void> {
       }
     }),
   );
-  try {
-    const gltf = await loader.loadAsync(`/models/gear/boots/sneaker.glb`);
-    const root = new THREE.Group();
-    root.add(gltf.scene);
-    fixedBootSrc.set("sneaker", root);
-  } catch {
-    /* fallback skinned / procedural */
-  }
+  await Promise.all(
+    BOOT_GLB_STYLES.map(async (style) => {
+      try {
+        const gltf = await loader.loadAsync(`/models/gear/boots/${style}.glb?v=sandalLift1`);
+        const root = new THREE.Group();
+        root.add(gltf.scene);
+        fixedBootSrc.set(style, root);
+      } catch {
+        /* fallback skinned / procedural */
+      }
+    }),
+  );
+  await Promise.all(
+    ARMOR_GLB_STYLES.map(async (style) => {
+      try {
+        const gltf = await loader.loadAsync(`/models/gear/armor/${style}.glb`);
+        const root = new THREE.Group();
+        root.add(gltf.scene);
+        fixedArmorSrc.set(style, root);
+      } catch {
+        /* fallback skinned */
+      }
+    }),
+  );
+  await Promise.all(
+    PANTS_GLB_STYLES.map(async (style) => {
+      try {
+        const gltf = await loader.loadAsync(`/models/gear/pants/${style}.glb`);
+        const root = new THREE.Group();
+        root.add(gltf.scene);
+        fixedPantsSrc.set(style, root);
+      } catch {
+        /* fallback skinned */
+      }
+    }),
+  );
   await Promise.all(
     HELMET_STYLES.map(async (style) => {
       try {
-        const gltf = await loader.loadAsync(`/models/gear/helmets/${style}.glb`);
+        const gltf = await loader.loadAsync(`/models/gear/helmets/${style}.glb?v=solid1`);
         const root = new THREE.Group();
         root.add(gltf.scene);
         fixedHelmetSrc.set(style, root);
@@ -780,16 +822,90 @@ function buildBootsMesh(paramsIn: BootsParams): THREE.Group {
   return g;
 }
 
+/** Trama de lona: color + roughness + bump (canvas 256). */
+const canvasWeaveCache = new Map<number, { map: THREE.CanvasTexture; rough: THREE.CanvasTexture; bump: THREE.CanvasTexture }>();
+function canvasWeaveMaps(seed: number): { map: THREE.CanvasTexture; rough: THREE.CanvasTexture; bump: THREE.CanvasTexture } {
+  const key = seed & 1023;
+  const hit = canvasWeaveCache.get(key);
+  if (hit) return hit;
+  const r = rngFromSeed(seed ^ 0xc4a5);
+  const size = 256;
+  const colorC = document.createElement("canvas");
+  const roughC = document.createElement("canvas");
+  const bumpC = document.createElement("canvas");
+  colorC.width = colorC.height = roughC.width = roughC.height = bumpC.width = bumpC.height = size;
+  const cg = colorC.getContext("2d")!;
+  const rg = roughC.getContext("2d")!;
+  const bg = bumpC.getContext("2d")!;
+  cg.fillStyle = "#e8e4dc";
+  cg.fillRect(0, 0, size, size);
+  rg.fillStyle = "#c8c8c8";
+  rg.fillRect(0, 0, size, size);
+  bg.fillStyle = "#808080";
+  bg.fillRect(0, 0, size, size);
+  const step = 3 + (r() * 2) | 0;
+  for (let y = 0; y < size; y += step) {
+    for (let x = 0; x < size; x += step) {
+      const warp = ((x / step) | 0) % 2 === 0;
+      const weft = ((y / step) | 0) % 2 === 0;
+      const thread = warp === weft;
+      const n = r() * 0.12;
+      const lit = thread ? 0.78 + n : 0.62 + n;
+      const v = (lit * 255) | 0;
+      cg.fillStyle = `rgb(${v},${(v * 0.98) | 0},${(v * 0.92) | 0})`;
+      cg.fillRect(x, y, step, step);
+      const rv = thread ? 200 + (r() * 40) | 0 : 150 + (r() * 50) | 0;
+      rg.fillStyle = `rgb(${rv},${rv},${rv})`;
+      rg.fillRect(x, y, step, step);
+      const bv = thread ? 150 + (r() * 40) | 0 : 90 + (r() * 40) | 0;
+      bg.fillStyle = `rgb(${bv},${bv},${bv})`;
+      bg.fillRect(x, y, step, step);
+    }
+  }
+  // Fibras finas
+  for (let i = 0; i < 900; i++) {
+    const x = (r() * size) | 0;
+    const y = (r() * size) | 0;
+    cg.fillStyle = `rgba(0,0,0,${0.04 + r() * 0.08})`;
+    cg.fillRect(x, y, 1 + (r() * 3) | 0, 1);
+    cg.fillStyle = `rgba(255,255,255,${0.03 + r() * 0.06})`;
+    cg.fillRect(x, y + 1, 1, 1);
+  }
+  const map = new THREE.CanvasTexture(colorC);
+  const rough = new THREE.CanvasTexture(roughC);
+  const bump = new THREE.CanvasTexture(bumpC);
+  for (const t of [map, rough, bump]) {
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.colorSpace = t === map ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    t.needsUpdate = true;
+  }
+  map.repeat.set(4.5, 4.5);
+  rough.repeat.copy(map.repeat);
+  bump.repeat.copy(map.repeat);
+  const out = { map, rough, bump };
+  canvasWeaveCache.set(key, out);
+  return out;
+}
+
 /** Clona zapatilla GLB rígida (+Y caña, +Z puntera). Tint/cordones por seed. */
 export function cloneFixedSneaker(params: BootsParams, left: boolean): THREE.Group | null {
-  const src = fixedBootSrc.get("sneaker");
+  return cloneFixedBoot(params, left);
+}
+
+/** Bota rígida GLB (cualquier estilo cargado). */
+export function cloneFixedBoot(params: BootsParams, left: boolean): THREE.Group | null {
+  const style = bootVisual(params.style);
+  const src = fixedBootSrc.get(style) ?? (style === "sneaker" ? fixedBootSrc.get("sneaker") : null);
   if (!src) return null;
   const g = src.clone(true);
   const r = rngFromSeed(params.seed ^ 0x5a17);
   const hue = params.leatherHue;
-  const upperC = new THREE.Color().setHSL(hue, 0.55 + r() * 0.25, 0.28 + r() * 0.28);
+  const metalish = style === "greaves" || style === "plate" || params.metalTone !== "none";
+  const upperC = metalish
+    ? new THREE.Color().setHSL(0.08 + hue * 0.06, 0.12, 0.42 + r() * 0.2)
+    : new THREE.Color().setHSL(hue, 0.45 + r() * 0.3, 0.22 + r() * 0.3);
   const upperDarkC = upperC.clone().offsetHSL(0, 0.05, -0.12);
-  const midC = new THREE.Color().setHSL(r() * 0.08, 0.05, 0.78 + r() * 0.15);
+  const midC = new THREE.Color().setHSL(r() * 0.08, 0.05, metalish ? 0.25 : 0.78 + r() * 0.15);
   const laceRoll = r();
   const laceC =
     laceRoll < 0.35
@@ -801,44 +917,313 @@ export function cloneFixedSneaker(params: BootsParams, left: boolean): THREE.Gro
           : new THREE.Color().setHSL(r(), 0.65, 0.45);
   const meshC = new THREE.Color().setHSL(hue, 0.12, 0.72 + r() * 0.15);
   const outsoleC = new THREE.Color().setHSL(0.08, 0.05, 0.06 + r() * 0.08);
-  const upper = new THREE.MeshStandardMaterial({ color: upperC, roughness: 0.62, metalness: 0.02 });
-  const upperDark = new THREE.MeshStandardMaterial({ color: upperDarkC, roughness: 0.7, metalness: 0.02 });
-  const midsole = new THREE.MeshStandardMaterial({ color: midC, roughness: 0.55, metalness: 0.04 });
+  const upper = new THREE.MeshStandardMaterial({
+    color: upperC,
+    roughness: metalish ? 0.35 : 0.62,
+    metalness: metalish ? 0.82 : 0.02,
+  });
+  const upperDark = new THREE.MeshStandardMaterial({
+    color: upperDarkC,
+    roughness: metalish ? 0.42 : 0.7,
+    metalness: metalish ? 0.75 : 0.02,
+  });
+  const midsole = new THREE.MeshStandardMaterial({ color: midC, roughness: 0.55, metalness: metalish ? 0.4 : 0.04 });
   const outsole = new THREE.MeshStandardMaterial({ color: outsoleC, roughness: 0.92, metalness: 0.02 });
-  const lace = new THREE.MeshStandardMaterial({ color: laceC, roughness: 0.75, metalness: 0 });
+  const lace = new THREE.MeshStandardMaterial({
+    color: laceC,
+    roughness: 0.75,
+    metalness: 0,
+    side: THREE.DoubleSide,
+  });
   const tongue = new THREE.MeshStandardMaterial({
     color: upperC.clone().offsetHSL(0, -0.05, -0.05),
     roughness: 0.68,
-    metalness: 0.02,
+    metalness: metalish ? 0.5 : 0.02,
   });
   const meshFab = new THREE.MeshStandardMaterial({ color: meshC, roughness: 0.8, metalness: 0.01 });
   const eyelet = new THREE.MeshStandardMaterial({ color: 0xc0c0c4, metalness: 0.85, roughness: 0.28 });
+  const accent = new THREE.MeshStandardMaterial({
+    color: new THREE.Color().setHSL((hue + 0.08) % 1, 0.55, 0.4),
+    roughness: 0.5,
+    metalness: metalish ? 0.7 : 0.05,
+  });
+  // Crocband: body=hue, band=clara (a veces tint), stripe+outsole=oscuro, logo=rojo
+  const crocsBandC =
+    style === "crocs"
+      ? r() < 0.4
+        ? new THREE.Color().setHSL(hue, 0.4 + r() * 0.3, 0.55 + r() * 0.2)
+        : new THREE.Color().setHSL(0.08, 0.03, 0.9 + r() * 0.06)
+      : midC;
+  const crocsBand = new THREE.MeshStandardMaterial({ color: crocsBandC, roughness: 0.55, metalness: 0.02 });
+  const crocsStripe = new THREE.MeshStandardMaterial({
+    color: outsoleC.clone().offsetHSL(0, 0, -0.02),
+    roughness: 0.7,
+    metalness: 0.02,
+  });
+  const crocsLogo = new THREE.MeshStandardMaterial({ color: 0xc41e1a, roughness: 0.4, metalness: 0.08 });
+  const crocsFoam = new THREE.MeshStandardMaterial({
+    color: new THREE.Color().setHSL(hue, 0.25 + r() * 0.35, 0.08 + r() * 0.22),
+    roughness: 0.78,
+    metalness: 0.0,
+  });
+  // Lona: trama canvas + bump; suela goma gris mate; cordones variables
+  const canvasHue = r();
+  const canvasUpperC = new THREE.Color().setHSL(
+    canvasHue,
+    r() < 0.15 ? 0.05 + r() * 0.12 : 0.35 + r() * 0.55,
+    0.18 + r() * 0.45,
+  );
+  const weave = canvasWeaveMaps(params.seed ^ 0x10a);
+  const canvasUpper = new THREE.MeshStandardMaterial({
+    color: canvasUpperC,
+    map: weave.map,
+    roughnessMap: weave.rough,
+    bumpMap: weave.bump,
+    bumpScale: 0.035,
+    roughness: 0.98,
+    metalness: 0,
+    side: THREE.DoubleSide,
+  });
+  const canvasClothDark = new THREE.MeshStandardMaterial({
+    color: canvasUpperC.clone().offsetHSL(0, 0.02, -0.08),
+    map: weave.map,
+    roughnessMap: weave.rough,
+    bumpMap: weave.bump,
+    bumpScale: 0.03,
+    roughness: 0.99,
+    metalness: 0,
+    side: THREE.DoubleSide,
+  });
+  const grayL = 0.55 + r() * 0.28;
+  const canvasGray = new THREE.Color().setHSL(0.08, 0.02 + r() * 0.03, grayL);
+  const toeBump = (() => {
+    const c = document.createElement("canvas");
+    c.width = c.height = 128;
+    const g = c.getContext("2d")!;
+    g.fillStyle = "#888";
+    g.fillRect(0, 0, 128, 128);
+    g.strokeStyle = "rgba(40,40,40,0.45)";
+    g.lineWidth = 1.2;
+    for (let i = -128; i < 256; i += 8) {
+      g.beginPath();
+      g.moveTo(i, 0);
+      g.lineTo(i + 128, 128);
+      g.stroke();
+      g.beginPath();
+      g.moveTo(i, 128);
+      g.lineTo(i + 128, 0);
+      g.stroke();
+    }
+    const t = new THREE.CanvasTexture(c);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.repeat.set(3.2, 2.4);
+    t.colorSpace = THREE.NoColorSpace;
+    t.needsUpdate = true;
+    return t;
+  })();
+  const canvasToe = new THREE.MeshStandardMaterial({
+    color: r() < 0.7 ? canvasGray.clone().offsetHSL(0, 0, 0.18) : new THREE.Color(0xefefec),
+    bumpMap: toeBump,
+    bumpScale: 0.025,
+    roughness: 0.78,
+    metalness: 0.02,
+    side: THREE.DoubleSide,
+  });
+  const canvasRubber = new THREE.MeshStandardMaterial({
+    color: canvasGray,
+    roughness: 0.88,
+    metalness: 0,
+    side: THREE.DoubleSide,
+  });
+  const canvasFoxing = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(0xf2f2ef),
+    roughness: 0.82,
+    metalness: 0,
+    side: THREE.DoubleSide,
+  });
+  const canvasCollar = new THREE.MeshStandardMaterial({
+    color: new THREE.Color().setHSL(0.1, 0.08, 0.82),
+    roughness: 0.9,
+    metalness: 0,
+    side: THREE.DoubleSide,
+  });
+  const canvasOut = new THREE.MeshStandardMaterial({
+    color: new THREE.Color().setHSL(0.08, 0.04, 0.35 + r() * 0.25),
+    roughness: 0.94,
+    metalness: 0,
+    side: THREE.DoubleSide,
+  });
+  const canvasStripe = new THREE.MeshStandardMaterial({
+    color: canvasUpperC.clone().offsetHSL(0, 0, -0.25),
+    roughness: 0.85,
+    metalness: 0,
+    side: THREE.DoubleSide,
+  });
+  const canvasLace = new THREE.MeshStandardMaterial({
+    color: laceC,
+    roughness: 0.94,
+    metalness: 0,
+    side: THREE.DoubleSide,
+    depthWrite: true,
+    polygonOffset: true,
+    polygonOffsetFactor: -8,
+    polygonOffsetUnits: -8,
+  });
 
   g.traverse((o) => {
     if (!(o instanceof THREE.Mesh) || !o.material) return;
     o.castShadow = true;
     const n = o.name;
     const matName = (Array.isArray(o.material) ? o.material[0]?.name : o.material.name)?.toLowerCase() ?? "";
+    if (style === "crocs") {
+      if (/axistoe/i.test(n)) o.material = new THREE.MeshStandardMaterial({ color: 0xff0000, roughness: 0.4 });
+      else if (/axisup/i.test(n)) o.material = new THREE.MeshStandardMaterial({ color: 0x00ff22, roughness: 0.4 });
+      else if (/logo/i.test(n) || /logo/.test(matName)) o.material = crocsLogo;
+      else if (/band/i.test(n) || /band/.test(matName)) o.material = crocsBand;
+      else if (/stripe/i.test(n) || /stripe/.test(matName)) o.material = crocsStripe;
+      else if (/outsole|tread/i.test(n) || /outsole/.test(matName))
+        o.material = new THREE.MeshStandardMaterial({ color: 0x050508, roughness: 0.92, metalness: 0 });
+      else if (/vent|sideslot/i.test(n) || /vent/.test(matName))
+        o.material = new THREE.MeshStandardMaterial({
+          color: 0x020202,
+          roughness: 0.9,
+          metalness: 0,
+        });
+      else if (/pivot/i.test(n) || /pivot/.test(matName))
+        o.material = new THREE.MeshStandardMaterial({ color: 0x0a0a0c, roughness: 0.75, metalness: 0 });
+      else o.material = new THREE.MeshStandardMaterial({ color: 0x0a0a0c, roughness: 0.82, metalness: 0 });
+      return;
+    }
+    if (style === "canvas") {
+      if (/lace/i.test(n) || /lace/.test(matName)) {
+        o.material = canvasLace;
+        o.renderOrder = 2;
+      } else if (/eyelet/i.test(n) || /eyelet/.test(matName)) {
+        o.material = eyelet;
+        o.renderOrder = 2;
+      } else if (/toecap/i.test(n) || /toecap/.test(matName)) o.material = canvasToe;
+      else if (/foxing/i.test(n) || /foxing/.test(matName)) o.material = canvasFoxing;
+      else if (/collar/i.test(n) || /collar/.test(matName)) o.material = canvasCollar;
+      else if (/midsole/i.test(n) || /midsole/.test(matName)) o.material = canvasRubber;
+      else if (/stripe/i.test(n) || /stripe/.test(matName)) o.material = canvasStripe;
+      else if (/outsole|tread/i.test(n) || /outsole/.test(matName)) o.material = canvasOut;
+      else if (/heel|upperdark|tongue|heelpatch/i.test(n) || /upperdark|tongue/.test(matName))
+        o.material = canvasClothDark;
+      else o.material = canvasUpper;
+      return;
+    }
     if (/lace/i.test(n) || /lace/.test(matName)) o.material = lace;
-    else if (/eyelet/i.test(n) || /eyelet/.test(matName)) o.material = eyelet;
-    else if (/outsole|tread/i.test(n) || /outsole/.test(matName)) o.material = outsole;
-    else if (/midsole|foxing|swoosh/i.test(n) || /midsole/.test(matName)) o.material = midsole;
+    else if (/eyelet|buckle|stud|bit|steel/i.test(n) || /eyelet|buckle|steel/.test(matName)) o.material = eyelet;
+    else if (/outsole|tread|stud\d/i.test(n) || /outsole/.test(matName)) o.material = outsole;
+    else if (/midsole|foxing|swoosh|rand|band/i.test(n) || /midsole|band/.test(matName)) o.material = midsole;
     else if (/mesh/i.test(n) || /mesh/.test(matName)) o.material = meshFab;
-    else if (/tongue/i.test(n) || /tongue/.test(matName)) o.material = tongue;
-    else if (/heel|collar|upperdark/i.test(n) || /upperdark/.test(matName)) o.material = upperDark;
+    else if (/tongue|accent|plate|shin|knee|greave|ridge/i.test(n) || /accent|plate/.test(matName))
+      o.material = /plate|shin|knee|greave|steel|ridge/i.test(n) ? upper : accent;
+    else if (/heel|collar|upperdark|clog|shaft|strap|ankle/i.test(n) || /upperdark|leather/.test(matName))
+      o.material = upperDark;
     else o.material = upper;
   });
 
-  // bootGrip ya escala ~1.3; mesh ~0.28 largo
-  g.scale.setScalar(0.95 + params.sole * 0.4);
+  const base =
+    style === "crocs" ? 1.7 : style === "canvas" || style === "sneaker" || style === "sport" || style === "sandal" ? 1.35 : 1.05;
+  g.scale.setScalar(base + params.sole * 0.45 + (params.height > 0.5 ? 0.08 : 0));
   if (!left) g.scale.x *= -1;
   applyItemGlow(g, hue, params.rarity);
   return g;
 }
 
+export function cloneFixedArmor(params: ArmorParams): THREE.Group | null {
+  const style = armorVisual(params.style);
+  const alias: Partial<Record<ArmorParams["style"], ArmorParams["style"]>> = {
+    hauberk: "chain",
+    gambeson: "padded",
+    lamellar: "scale",
+    leather: "leatherJacket",
+    coat: "jacket",
+    duster: "jacket",
+    snow: "hoodie",
+    jersey: "hoodie",
+  };
+  const key = alias[style] ?? style;
+  const src = fixedArmorSrc.get(key);
+  if (!src) return null;
+  const g = src.clone(true);
+  const r = rngFromSeed(params.seed ^ 0xa301);
+  const hue = params.hue;
+  const metalish =
+    style === "plate" || style === "cuirass" || style === "chain" || style === "scale" || style === "brigandine";
+  const baseC = metalish
+    ? new THREE.Color().setHSL(0.08 + hue * 0.05, 0.1, params.finish === "darkened" ? 0.22 : 0.48)
+    : new THREE.Color().setHSL(hue, 0.35 + r() * 0.25, params.finish === "darkened" ? 0.18 : 0.38);
+  const trimC = baseC.clone().offsetHSL(0.02, 0.05, -0.12);
+  const accentC = new THREE.Color().setHSL((params.accentHue ?? hue + 0.35) % 1, 0.55, 0.4);
+  const base = new THREE.MeshStandardMaterial({
+    color: baseC,
+    roughness: metalish ? 0.32 : 0.82,
+    metalness: metalish ? 0.88 : 0.04,
+  });
+  const trim = new THREE.MeshStandardMaterial({
+    color: trimC,
+    roughness: metalish ? 0.4 : 0.75,
+    metalness: metalish ? 0.7 : 0.08,
+  });
+  const accent = new THREE.MeshStandardMaterial({ color: accentC, roughness: 0.55, metalness: 0.15 });
+  g.traverse((o) => {
+    if (!(o instanceof THREE.Mesh) || !o.material) return;
+    o.castShadow = true;
+    const n = o.name;
+    if (/zip|stud|rivet|badge|buckle|mag/i.test(n)) o.material = accent;
+    else if (/trim|dark|strap|pocket|fauld|lame|quilt|cord|hood|sleeve|back|flap/i.test(n)) o.material = trim;
+    else o.material = base;
+  });
+  g.scale.setScalar(0.95 + params.bulk * 0.25);
+  g.position.set(0, -0.05, 0.02);
+  applyItemGlow(g, hue, params.rarity, { lights: true });
+  return g;
+}
+
+export function cloneFixedPants(params: PantsParams): THREE.Group | null {
+  const style = pantsVisual(params.style);
+  const src = fixedPantsSrc.get(style);
+  if (!src) return null;
+  const g = src.clone(true);
+  const r = rngFromSeed(params.seed ^ 0xb00b);
+  const hue = params.hue;
+  const metalish = style === "plated" || style === "armored";
+  const baseC = metalish
+    ? new THREE.Color().setHSL(0.1, 0.08, 0.4)
+    : new THREE.Color().setHSL(hue, style === "jeans" ? 0.35 : 0.25, 0.28 + r() * 0.2);
+  const trimC = baseC.clone().offsetHSL(0.05, 0.1, style === "jeans" ? 0.2 : -0.1);
+  const base = new THREE.MeshStandardMaterial({
+    color: baseC,
+    roughness: metalish ? 0.35 : 0.88,
+    metalness: metalish ? 0.85 : 0.02,
+  });
+  const trim = new THREE.MeshStandardMaterial({
+    color: trimC,
+    roughness: 0.7,
+    metalness: metalish ? 0.6 : 0.05,
+  });
+  g.traverse((o) => {
+    if (!(o instanceof THREE.Mesh) || !o.material) return;
+    o.castShadow = true;
+    const n = o.name;
+    if (/rivet|plate|knee|greave|cod|stripe|stitch|loop|fly|cargo|flap|pocket|apron|pleat/i.test(n))
+      o.material = trim;
+    else o.material = base;
+  });
+  const len = params.length ?? 0.7;
+  g.scale.setScalar(0.9 + (params.shellScale ?? 1) * 0.15);
+  g.scale.y *= 0.85 + len * 0.25;
+  g.position.set(0, -0.12, 0);
+  applyItemGlow(g, hue, params.rarity);
+  return g;
+}
+
 export function buildWornBootMesh(params: BootsParams): THREE.Group {
-  if (bootVisual(params.style) === "sneaker") {
-    const baked = cloneFixedSneaker(params, true);
+  const vs = bootVisual(params.style);
+  if (vs === "sneaker" || vs === "crocs" || vs === "canvas" || vs === "sport" || vs === "sandal") {
+    const baked = cloneFixedBoot(params, true);
     if (baked) {
       baked.scale.multiplyScalar(1.15);
       return baked;
@@ -2428,7 +2813,8 @@ function cloneFixedHelmet(params: HelmetParams): THREE.Group | null {
     else o.material = shell.clone();
   });
 
-  const scale = (0.14 + params.dome * 0.55) / 0.12;
+  // GLB ~r 0.12–0.18; dome loot era chico → boost para que se lean en cabeza.
+  const scale = (0.22 + params.dome * 0.85) / 0.12;
   g.scale.setScalar(scale);
   return g;
 }

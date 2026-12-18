@@ -1,7 +1,24 @@
+import {
+  clearOpenFreeMapWaterCache,
+  fetchOpenFreeMapWater,
+  prefetchOpenFreeMapWater,
+} from "./osmVectorTiles";
+
 /** Escala horizontal 1:4 respecto de la Tierra (PLAN) - 1:10 para el terreno real. */
-export const WORLD_SCALE = 1 / 8;
-/** Relieve visual (metros reales → altura de juego). Ligera exageración para legibilidad. */
-const VERT = WORLD_SCALE * 1;
+/** Escala horizontal metros reales → unidades de juego. Live=1/5; región bakeada suele ser 1. */
+export let WORLD_SCALE = 1 / 5;
+/** Relieve (metros DEM → altura de juego). */
+let VERT = WORLD_SCALE * 1;
+
+/** Ajusta escala (p.ej. región bakeada 1:1). */
+export function setWorldScale(horizontal: number, vert = horizontal): void {
+  WORLD_SCALE = horizontal;
+  VERT = vert;
+}
+
+export function getVertScale(): number {
+  return VERT;
+}
 const M_PER_DEG = 111_320;
 const TILE_Z = 13; // Terrarium ~19 m/px; cerca alcanza para cañones/acantilados
 const MAPBOX_TOKEN = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env?.VITE_MAPBOX_TOKEN ?? "";
@@ -26,7 +43,7 @@ export function setOrigin(lat: number, lon: number): void {
   originLon = lon;
 }
 
-/** Recentrar el origen geo en (lat,lon). Obligatorio tras viajes largos: coords enormes → texturas/mesh rotas (float32). */
+/** Recentrar origen. DEM/PBF crudo se conservan (geo); solo se tiran proyecciones de agua. */
 export function rebaseOrigin(lat: number, lon: number): void {
   originLat = lat;
   originLon = lon;
@@ -37,6 +54,8 @@ export function rebaseOrigin(lat: number, lon: number): void {
   waterFailUntil = 0;
   waterCx = 1e15;
   waterCz = 1e15;
+  waterTiles.clear();
+  clearOpenFreeMapWaterCache();
   segs.length = 0;
   rings.length = 0;
   segHash.clear();
@@ -191,6 +210,7 @@ function requestTile(z: number, x: number, y: number): void {
 }
 
 function sampleTile(z: number, lon: number, lat: number): number | null {
+  if (bakedHooks) return null; // mundo bakeado: sin DEM en red
   const { tx, ty, fx, fy } = lonLatToTile(lon, lat, z);
   requestTile(z, tx, ty);
   const data = tiles.get(keyOf(z, tx, ty));
@@ -245,6 +265,11 @@ export function elevationMeters(x: number, z: number): number {
   return sampleTileFallback(lon, lat) ?? 0;
 }
 
+/** DEM por lat/lon (dispara carga de tiles; null si aún no hay). */
+export function elevMetersAtLatLon(lat: number, lon: number): number | null {
+  return sampleTileFallback(lon, lat);
+}
+
 export function latLonToGame(lat: number, lon: number): { x: number; z: number } {
   const north = (lat - originLat) * M_PER_DEG;
   const east = (lon - originLon) * M_PER_DEG * Math.max(0.15, Math.cos((lat * Math.PI) / 180));
@@ -258,7 +283,35 @@ function elevAt(x: number, z: number): number | null {
 
 /** True si ya hay DEM cargado en ese punto (no inventar tierra/agua). */
 export function terrainSampleReady(x: number, z: number): boolean {
+  if (bakedHooks?.ready(x, z)) return true;
   return elevAt(x, z) != null;
+}
+
+type BakedSample = {
+  h: number;
+  water: boolean;
+  elev: number;
+  flowX: number;
+  flowZ: number;
+  depth: number;
+  surface: number;
+};
+
+type BakedHooks = {
+  sample: (x: number, z: number) => BakedSample | null;
+  ready: (x: number, z: number) => boolean;
+};
+
+let bakedHooks: BakedHooks | null = null;
+
+/** Región prehorneada: sampleTerrain no usa DEM/OSM live. */
+export function setBakedTerrainHooks(hooks: BakedHooks | null): void {
+  bakedHooks = hooks;
+  dirty = true;
+}
+
+export function hasBakedTerrainHooks(): boolean {
+  return bakedHooks != null;
 }
 
 type Seg = { ax: number; az: number; bx: number; bz: number; hw: number; fx: number; fz: number };
@@ -316,10 +369,12 @@ function rebuildHash(): void {
 
 function widthOf(tags: Record<string, string>): number {
   const ww = tags.waterway ?? "";
-  if (ww === "river" || ww === "riverbank") return 28;
-  if (ww === "canal") return 14;
-  if (ww === "stream" || ww === "ditch" || ww === "drain") return 10;
-  return 18;
+  // Anchos en unidades de juego (WORLD_SCALE ya aplicado en coords).
+  if (ww === "river" || ww === "riverbank") return 18;
+  if (ww === "canal") return 9;
+  if (ww === "stream") return 5;
+  if (ww === "ditch" || ww === "drain") return 2.5;
+  return 10;
 }
 
 export type CascadeSpot = { x: number; z: number; h: number; drop: number; fx: number; fz: number };
@@ -425,18 +480,18 @@ function queryWater(x: number, z: number): {
   flowZ: number;
 } {
   for (const r of rings) {
-    if (inRing(x, z, r)) return { water: true, bank: false, carve: 3.4, depth: 1, flowX: 0.04, flowZ: 0.02 };
+    if (inRing(x, z, r)) return { water: true, bank: false, carve: 1.6, depth: 1, flowX: 0.04, flowZ: 0.02 };
   }
   const n = nearestSeg(x, z);
   if (!n) return { water: false, bank: false, carve: 0, depth: 0, flowX: 0, flowZ: 1 };
   const { s, d } = n;
   if (d <= s.hw) {
     const depth = Math.max(0.15, 1 - d / s.hw);
-    return { water: true, bank: false, carve: 1.8 + depth * 3.4, depth, flowX: s.fx, flowZ: s.fz };
+    return { water: true, bank: false, carve: 0.7 + depth * 1.4, depth, flowX: s.fx, flowZ: s.fz };
   }
-  if (d <= s.hw * 2.8) {
-    const u = 1 - (d - s.hw) / (s.hw * 1.8);
-    return { water: false, bank: true, carve: 0.55 * u, depth: 0, flowX: s.fx, flowZ: s.fz };
+  if (d <= s.hw * 1.8) {
+    const u = 1 - (d - s.hw) / (s.hw * 0.8);
+    return { water: false, bank: true, carve: 0.25 * u, depth: 0, flowX: s.fx, flowZ: s.fz };
   }
   return { water: false, bank: false, carve: 0, depth: 0, flowX: s.fx, flowZ: s.fz };
 }
@@ -470,10 +525,69 @@ let waterCx = 0;
 let waterCz = 0;
 let waterReady = false;
 let waterFailUntil = 0;
-const WATER_M = 16_000;
+/** ~20 km reales → bbox OSM; tiles se acumulan en cache. */
+const WATER_M = 20_000;
+const WATER_TILE_MAX = 72;
+type WaterTile = { segs: Seg[]; rings: Ring[] };
+const waterTiles = new Map<string, WaterTile>();
+
+function rebuildWaterFromTiles(): void {
+  segs.length = 0;
+  rings.length = 0;
+  for (const t of waterTiles.values()) {
+    segs.push(...t.segs);
+    rings.push(...t.rings);
+  }
+  rebuildHash();
+  rebuildTerrainFeatures();
+}
+
+function parseWaterElements(
+  elements: { type: string; tags?: Record<string, string>; geometry?: { lat: number; lon: number }[] }[],
+): WaterTile {
+  const nextSegs: Seg[] = [];
+  const nextRings: Ring[] = [];
+  for (const el of elements) {
+    const g = el.geometry;
+    if (!g || g.length < 2) continue;
+    const tags = el.tags ?? {};
+    const closed = g.length > 3 && g[0]!.lat === g[g.length - 1]!.lat && g[0]!.lon === g[g.length - 1]!.lon;
+    const lake =
+      tags.natural === "water" ||
+      tags.natural === "bay" ||
+      tags.natural === "wetland" ||
+      tags.landuse === "reservoir" ||
+      tags.landuse === "basin" ||
+      tags.water != null ||
+      tags.waterway === "riverbank";
+    if (lake && closed) {
+      const poly = g.map((p) => latLonToGame(p.lat, p.lon));
+      nextRings.push({
+        pts: poly,
+        minX: Math.min(...poly.map((p) => p.x)),
+        maxX: Math.max(...poly.map((p) => p.x)),
+        minZ: Math.min(...poly.map((p) => p.z)),
+        maxZ: Math.max(...poly.map((p) => p.z)),
+      });
+    }
+    // Costa: solo como borde (no rellenar océano entero).
+    const coast = tags.natural === "coastline";
+    const hw = coast ? 22 : lake ? 28 : widthOf(tags);
+    for (let i = 1; i < g.length; i++) {
+      const a = latLonToGame(g[i - 1]!.lat, g[i - 1]!.lon);
+      const b = latLonToGame(g[i]!.lat, g[i]!.lon);
+      const fx = b.x - a.x;
+      const fz = b.z - a.z;
+      const len = Math.hypot(fx, fz) || 1;
+      nextSegs.push({ ax: a.x, az: a.z, bx: b.x, bz: b.z, hw, fx: fx / len, fz: fz / len });
+    }
+  }
+  return { segs: nextSegs, rings: nextRings };
+}
 
 /** Prefetch DEM alrededor del origen de paint (mejor relieve sin esperar al sample). */
 export function prefetchTerrain(ox: number, oz: number, radius = 900): void {
+  if (bakedHooks) return;
   const step = 180;
   for (let z = -radius; z <= radius; z += step) {
     for (let x = -radius; x <= radius; x += step) {
@@ -484,15 +598,89 @@ export function prefetchTerrain(ox: number, oz: number, radius = 900): void {
   }
 }
 
+/** Prefetch DEM en lat/lon (destino de viaje; no depende del origen actual). */
+export function prefetchTerrainAtLatLon(lat: number, lon: number, radiusM = 10_000): void {
+  if (bakedHooks) return;
+  const dLat = radiusM / M_PER_DEG;
+  const cos = Math.max(0.15, Math.cos((lat * Math.PI) / 180));
+  const dLon = radiusM / (M_PER_DEG * cos);
+  const step = dLat / 6;
+  const stepLon = dLon / 6;
+  for (let la = lat - dLat; la <= lat + dLat; la += step) {
+    for (let lo = lon - dLon; lo <= lon + dLon; lo += stepLon) {
+      sampleTile(TILE_Z, lo, la);
+      sampleTile(TILE_Z - 1, lo, la);
+      sampleTile(TILE_Z - 2, lo, la);
+    }
+  }
+}
+
+/** Calienta PBF de agua del destino (geo-cache). */
+export function prefetchWaterAtLatLon(lat: number, lon: number, radiusM = 12_000): void {
+  if (bakedHooks) return;
+  const dLat = radiusM / M_PER_DEG;
+  const cos = Math.max(0.15, Math.cos((lat * Math.PI) / 180));
+  const dLon = radiusM / (M_PER_DEG * cos);
+  prefetchOpenFreeMapWater(lat - dLat, lon - dLon, lat + dLat, lon + dLon);
+}
+
+async function fetchOverpassWater(bb: string): Promise<WaterTile> {
+  const q = `[out:json][timeout:28][maxsize:16000000];(way["natural"="water"](${bb});way["natural"="bay"](${bb});way["natural"="wetland"](${bb});way["natural"="coastline"](${bb});way["landuse"="reservoir"](${bb});way["landuse"="basin"](${bb});way["water"](${bb});way["waterway"~"^(river|riverbank|canal|stream|ditch|drain)$"](${bb});relation["natural"="water"](${bb});relation["type"="multipolygon"]["natural"="water"](${bb});relation["waterway"="riverbank"](${bb});relation["water"](${bb}););out geom qt;`;
+  const mirrors = [
+    "/api/overpass",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
+  ];
+  let last = "overpass";
+  for (const url of mirrors) {
+    try {
+      const proxy = url.startsWith("/");
+      const r = await fetch(url, {
+        method: "POST",
+        headers: proxy
+          ? { "Content-Type": "application/json" }
+          : { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+        body: proxy ? JSON.stringify({ data: q }) : `data=${encodeURIComponent(q)}`,
+      });
+      if (!r.ok) {
+        last = String(r.status);
+        continue;
+      }
+      const text = await r.text();
+      if (!text || text.startsWith("<")) {
+        last = "html";
+        continue;
+      }
+      const json = JSON.parse(text) as {
+        elements?: { type: string; tags?: Record<string, string>; geometry?: { lat: number; lon: number }[] }[];
+      };
+      return parseWaterElements(json.elements ?? []);
+    } catch (err) {
+      last = err instanceof Error ? err.message : String(err);
+    }
+  }
+  throw new Error(last);
+}
+
 export function ensureOsmWater(ox: number, oz: number, _tile: number): void {
-  if (waterBusy || Date.now() < waterFailUntil) return;
+  if (bakedHooks || waterBusy || Date.now() < waterFailUntil) return;
   const half = WATER_M * WORLD_SCALE;
-  if (waterReady && Math.hypot(ox - waterCx, oz - waterCz) < half * 0.55) return;
-  const step = Math.max(40, half * 0.8);
+  // Sticky: no refetch hasta alejarse ~70% del radio del tile.
+  if (waterReady && Math.hypot(ox - waterCx, oz - waterCz) < half * 0.7) return;
+  const step = Math.max(80, half * 0.85);
   const cx = Math.round(ox / step) * step;
   const cz = Math.round(oz / step) * step;
   const key = `${cx.toFixed(0)}:${cz.toFixed(0)}`;
   if (key === waterKey) return;
+  // Cache hit: reactivar tile sin red ni repaint si ya estaba mergeado.
+  const cached = waterTiles.get(key);
+  if (cached) {
+    waterKey = key;
+    waterCx = cx;
+    waterCz = cz;
+    waterReady = true;
+    return;
+  }
   waterBusy = true;
   const pts = [
     gameToLatLon(cx - half, cz - half),
@@ -505,78 +693,28 @@ export function ensureOsmWater(ox: number, oz: number, _tile: number): void {
   const w = Math.min(...pts.map((p) => p.lon));
   const e = Math.max(...pts.map((p) => p.lon));
   const bb = `${s},${w},${n},${e}`;
-  const q = `[out:json][timeout:25][maxsize:12000000];(way["natural"="water"](${bb});way["natural"="bay"](${bb});way["natural"="wetland"](${bb});way["landuse"="reservoir"](${bb});way["landuse"="basin"](${bb});way["waterway"~"^(river|riverbank|canal|stream)$"](${bb});relation["natural"="water"](${bb});relation["waterway"="riverbank"](${bb}););out geom qt;`;
-  const mirrors = [
-    "/api/overpass",
-    "https://overpass.kumi.systems/api/interpreter",
-    "https://overpass-api.de/api/interpreter",
-  ];
-  const fetchWater = async () => {
-    let last = "overpass";
-    for (const url of mirrors) {
-      try {
-        const proxy = url.startsWith("/");
-        const r = await fetch(url, {
-          method: "POST",
-          headers: proxy
-            ? { "Content-Type": "application/json" }
-            : { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
-          body: proxy ? JSON.stringify({ data: q }) : `data=${encodeURIComponent(q)}`,
-        });
-        if (!r.ok) {
-          last = String(r.status);
-          continue;
-        }
-        const text = await r.text();
-        if (!text || text.startsWith("<")) {
-          last = "html";
-          continue;
-        }
-        return JSON.parse(text) as {
-          elements?: { type: string; tags?: Record<string, string>; geometry?: { lat: number; lon: number }[] }[];
-        };
-      } catch (e) {
-        last = e instanceof Error ? e.message : String(e);
+  void (async () => {
+    // Primario: OpenFreeMap MVT (gratis, sin key). Fallback Overpass.
+    let tile: WaterTile | null = null;
+    try {
+      const mvt = await fetchOpenFreeMapWater(s, w, n, e);
+      if (mvt.rings.length > 0 || mvt.segs.length > 0) {
+        tile = { segs: mvt.segs, rings: mvt.rings };
       }
+    } catch {
+      /* fallback */
     }
-    throw new Error(last);
-  };
-  void fetchWater()
-    .then((json: { elements?: { type: string; tags?: Record<string, string>; geometry?: { lat: number; lon: number }[] }[] }) => {
-      const nextSegs: Seg[] = [];
-      const nextRings: Ring[] = [];
-      for (const el of json.elements ?? []) {
-        const g = el.geometry;
-        if (!g || g.length < 2) continue;
-        const tags = el.tags ?? {};
-        const closed = g.length > 3 && g[0]!.lat === g[g.length - 1]!.lat && g[0]!.lon === g[g.length - 1]!.lon;
-        const lake = tags.natural === "water" || tags.water != null || tags.waterway === "riverbank";
-        if (lake && closed) {
-          const poly = g.map((p) => latLonToGame(p.lat, p.lon));
-          nextRings.push({
-            pts: poly,
-            minX: Math.min(...poly.map((p) => p.x)),
-            maxX: Math.max(...poly.map((p) => p.x)),
-            minZ: Math.min(...poly.map((p) => p.z)),
-            maxZ: Math.max(...poly.map((p) => p.z)),
-          });
-        }
-        const hw = lake ? 26 : widthOf(tags);
-        for (let i = 1; i < g.length; i++) {
-          const a = latLonToGame(g[i - 1]!.lat, g[i - 1]!.lon);
-          const b = latLonToGame(g[i]!.lat, g[i]!.lon);
-          const fx = b.x - a.x;
-          const fz = b.z - a.z;
-          const len = Math.hypot(fx, fz) || 1;
-          nextSegs.push({ ax: a.x, az: a.z, bx: b.x, bz: b.z, hw, fx: fx / len, fz: fz / len });
-        }
+    if (!tile) tile = await fetchOverpassWater(bb);
+    return tile;
+  })()
+    .then((tile) => {
+      waterTiles.set(key, tile);
+      while (waterTiles.size > WATER_TILE_MAX) {
+        const oldest = waterTiles.keys().next().value as string | undefined;
+        if (!oldest) break;
+        waterTiles.delete(oldest);
       }
-      segs.length = 0;
-      rings.length = 0;
-      segs.push(...nextSegs);
-      rings.push(...nextRings);
-      rebuildHash();
-      rebuildTerrainFeatures();
+      rebuildWaterFromTiles();
       waterKey = key;
       waterCx = cx;
       waterCz = cz;
@@ -591,6 +729,31 @@ export function ensureOsmWater(ox: number, oz: number, _tile: number): void {
     });
 }
 
+/**
+ * 1 = orilla, 0 = mar abierto.
+ * Falloff corto (~160 u) para que el talud se lea en el LOD cercano.
+ */
+function oceanLandProximity(x: number, z: number): number {
+  const radii = [5, 12, 22, 40, 70, 110, 160, 240];
+  let best = Infinity;
+  for (const r of radii) {
+    const steps = r < 50 ? 8 : 10;
+    for (let i = 0; i < steps; i++) {
+      const a = (i / steps) * Math.PI * 2 + r * 0.017;
+      const e = elevAt(x + Math.cos(a) * r, z + Math.sin(a) * r);
+      if (e != null && e > 1.2) {
+        best = Math.min(best, r);
+        break;
+      }
+    }
+    if (best < r) break;
+  }
+  if (!Number.isFinite(best)) return 0;
+  const u = Math.min(1, best / 160);
+  // Baja rápido tras la playa, sin cliff a u≈0.
+  return Math.pow(1 - u, 1.25);
+}
+
 export function sampleTerrain(x: number, z: number): {
   h: number;
   water: boolean;
@@ -600,6 +763,10 @@ export function sampleTerrain(x: number, z: number): {
   depth: number;
   surface: number;
 } {
+  if (bakedHooks) {
+    const s = bakedHooks.sample(x, z);
+    if (s) return s;
+  }
   const elev = elevAt(x, z);
   if (elev == null) return { h: 0, water: false, elev: 0, flowX: 0, flowZ: 0, depth: 0, surface: 0 };
   const { lat, lon } = gameToLatLon(x, z);
@@ -630,22 +797,29 @@ export function sampleTerrain(x: number, z: number): {
     flowX /= fl;
     flowZ /= fl;
   }
-  // Terrarium suele clavar el mar en ~0; satélite + umbral bajo → océano.
-  // El lecho (y elev reportada) debe ser siempre < 0 m.
-  const ocean = elev < 0 || elev <= 0.75 || (elev < 14 && satW >= 0.42 && !wq.water);
+  // Océano: DEM ≤0 o flat+sat. NO inventar lagos urbanos con satélite.
+  const ocean = elev < 0 || (elev <= 1.2 && satW >= 0.45 && !wq.bank);
   if (ocean) {
     let bedM: number;
-    if (elev < 0) {
-      bedM = elev; // batimetría real del DEM
+    if (elev < -5) {
+      bedM = elev; // batimetría DEM si existe
     } else {
-      // DEM sin profundidad: sintetizar lecho según confianza de agua sat + cercanía a 0
-      const bySat = 10 + satW * 110;
-      const byFlat = elev <= 0.75 ? 22 : Math.max(6, 28 - elev * 1.4);
-      bedM = -(bySat * 0.7 + byFlat * 0.3);
+      // Terrarium sin batimetría: playa suave → talud visible (VERT=1/8).
+      const land = oceanLandProximity(x, z); // 1 = costa, 0 = abierto
+      const t = 1 - land; // 0 orilla → 1 lejos
+      const satDeep = Math.max(0, Math.min(1, (satW - 0.35) / 0.65));
+      // Metros: orilla baja, a ~40–80 u ya hay talud legible en juego.
+      const near = 3 + satDeep * 10; // ~0.4–1.6 u
+      const mid = 90 + satDeep * 220; // ~11–39 u
+      const far = 550 + satDeep * 2400;
+      const ease = t * t * (0.65 + 0.35 * t); // arranque suave, luego cae
+      const abyss = Math.pow(t, 1.55);
+      bedM = -(near + (mid - near) * ease + (far - mid) * abyss);
+      if (elev < 0) bedM = Math.min(bedM, elev * 0.85 - near);
+      bedM = Math.max(bedM, -4500);
     }
-    bedM = Math.min(bedM, -2); // nunca al nivel del mar ni por encima
     const h = bedM * VERT;
-    const surface = 0.04; // espejo ≈ 0 m
+    const surface = 0.04;
     return {
       h,
       water: true,
@@ -656,10 +830,10 @@ export function sampleTerrain(x: number, z: number): {
       surface,
     };
   }
-  const satLake = !wq.water && satW >= 0.48 && elev < 650;
-  const water = wq.water || satLake;
-  const depth01 = wq.water ? wq.depth : satLake ? Math.max(0.35, Math.min(1, 1 - elev / 90)) : 0;
-  const carve = wq.water || wq.bank ? wq.carve : satLake ? 1.6 + depth01 * 2.2 : 0;
+  // Inland: SOLO OSM (sin satLake → evita “laguitos” por techos/sombras azules).
+  const water = wq.water;
+  const depth01 = wq.water ? wq.depth : 0;
+  const carve = wq.water ? Math.min(2.2, 0.9 + depth01 * 1.6) : wq.bank ? wq.carve * 0.45 : 0;
   const surface = elev * VERT;
   let h = water || wq.bank ? surface - carve : surface;
   // Cuevas locales: piso hundido dentro del tubo de entrada
