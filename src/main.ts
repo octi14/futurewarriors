@@ -619,24 +619,77 @@ andesBtn?.addEventListener("click", (e) => {
 }
 
 let lookPointer: number | null = null;
+let lastLookX = 0;
+let lastLookY = 0;
 window.addEventListener("pointerdown", (e) => {
   unlockWaterAudio();
   if (uiOpen() || document.pointerLockElement) return;
   const t = e.target as HTMLElement;
-  if (t.closest("#inv, #char, #help, #combat-hud, #view-btn, #torch-btn, #spawn-andes-btn, #fp-cam-btn, #fp-cam-panel, #geo-map, #world-map, #travel-confirm, #login")) return;
+  if (t.closest("#inv, #char, #help, #combat-hud, #view-btn, #torch-btn, #spawn-andes-btn, #fp-cam-btn, #fp-cam-panel, #fs-btn, #touch-controls, #geo-map, #world-map, #travel-confirm, #login")) return;
   lookPointer = e.pointerId;
+  lastLookX = e.clientX;
+  lastLookY = e.clientY;
 });
 window.addEventListener("pointermove", (e) => {
   if (e.pointerId !== lookPointer || uiOpen()) return;
+  const dx = e.clientX - lastLookX;
+  const dy = e.clientY - lastLookY;
+  lastLookX = e.clientX;
+  lastLookY = e.clientY;
   if (world.taxi?.mode === "drive") return;
-  lookYaw -= e.movementX * 0.0014;
-  render.addPitch(-e.movementY * 0.0011);
+  lookYaw -= dx * 0.0022;
+  render.addPitch(-dy * 0.0018);
 });
 window.addEventListener("pointerup", (e) => {
   if (e.pointerId === lookPointer) lookPointer = null;
 });
 window.addEventListener("pointercancel", (e) => {
   if (e.pointerId === lookPointer) lookPointer = null;
+});
+
+// Botón de pantalla completa
+const fsBtn = document.getElementById("fs-btn") as HTMLButtonElement | null;
+if (fsBtn) {
+  const syncFs = () => fsBtn.setAttribute("aria-pressed", document.fullscreenElement ? "true" : "false");
+  fsBtn.addEventListener("click", () => {
+    if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+    else void document.documentElement.requestFullscreen?.().catch(() => {});
+  });
+  document.addEventListener("fullscreenchange", syncFs);
+}
+
+// Controles táctiles (móvil)
+document.querySelectorAll<HTMLButtonElement>("#touch-controls .t-btn").forEach((btn) => {
+  const key = btn.dataset.key;
+  const act = btn.dataset.act;
+  const tap = btn.dataset.tap;
+  const down = (e: PointerEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    btn.setPointerCapture?.(e.pointerId);
+    btn.classList.add("on");
+    if (key) {
+      keys.add(key);
+      if (key === "Space" && !uiOpen() && world.taxi?.mode !== "drive") jumpQueued = true;
+    } else if (act === "attack") {
+      lmbHeld = true;
+      doAttack();
+    } else if (act === "block") {
+      setBlocking(world, true);
+    } else if (tap) {
+      window.dispatchEvent(new KeyboardEvent("keydown", { code: tap }));
+    }
+  };
+  const up = (e: PointerEvent) => {
+    e.preventDefault();
+    btn.classList.remove("on");
+    if (key) keys.delete(key);
+    else if (act === "attack") lmbHeld = false;
+    else if (act === "block") setBlocking(world, false);
+  };
+  btn.addEventListener("pointerdown", down);
+  btn.addEventListener("pointerup", up);
+  btn.addEventListener("pointercancel", up);
 });
 
 window.addEventListener("mousemove", (e) => {
@@ -650,7 +703,7 @@ window.addEventListener("mousemove", (e) => {
 });
 window.addEventListener("mousedown", (e) => {
   const t = e.target as HTMLElement;
-  if (t.closest("#inv, #char, #help, #combat-hud, #view-btn, #torch-btn, #spawn-andes-btn, #fp-cam-btn, #fp-cam-panel, #geo-map, #world-map, #travel-confirm, #login")) return;
+  if (t.closest("#inv, #char, #help, #combat-hud, #view-btn, #torch-btn, #spawn-andes-btn, #fp-cam-btn, #fp-cam-panel, #fs-btn, #touch-controls, #geo-map, #world-map, #travel-confirm, #login")) return;
   if (world.taxi?.mode === "drive") return;
   if (!uiOpen() && !document.pointerLockElement && matchMedia("(pointer: fine)").matches) {
     requestLookLock();

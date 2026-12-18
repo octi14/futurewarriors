@@ -642,6 +642,69 @@
         cursor: pointer;
       }
       #fp-cam-btn { left: max(350px, calc(env(safe-area-inset-left) + 340px)) !important; }
+      #fs-btn {
+        pointer-events: auto;
+        position: absolute;
+        top: max(12px, env(safe-area-inset-top));
+        right: max(12px, env(safe-area-inset-right));
+        z-index: 8;
+        min-width: 44px;
+        min-height: 44px;
+        padding: 0 10px;
+        border-radius: 4px;
+        border: 1px solid rgba(196, 165, 116, .55);
+        background: rgba(42, 28, 16, .9);
+        color: #e8dcc4;
+        font: 700 16px/1 Cinzel, Palatino, serif;
+        cursor: pointer;
+      }
+      #touch-controls {
+        display: none;
+        pointer-events: none;
+        position: fixed;
+        inset: 0;
+        z-index: 9;
+        user-select: none;
+        -webkit-user-select: none;
+        touch-action: none;
+      }
+      @media (pointer: coarse), (max-width: 900px) {
+        #touch-controls { display: block; }
+      }
+      .t-pad, .t-acts {
+        position: absolute;
+        bottom: max(16px, env(safe-area-inset-bottom));
+        pointer-events: none;
+        display: grid;
+        gap: 8px;
+      }
+      .t-pad {
+        left: max(14px, env(safe-area-inset-left));
+        grid-template-columns: repeat(3, 52px);
+        grid-template-rows: repeat(3, 52px);
+      }
+      .t-acts {
+        right: max(14px, env(safe-area-inset-right));
+        grid-template-columns: repeat(3, 52px);
+        grid-template-rows: repeat(2, 52px);
+      }
+      .t-btn {
+        pointer-events: auto;
+        touch-action: none;
+        border-radius: 12px;
+        border: 1px solid rgba(212, 184, 134, .55);
+        background: rgba(28, 20, 14, .72);
+        color: #f0e4cc;
+        font: 700 18px/1 system-ui, sans-serif;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        -webkit-tap-highlight-color: transparent;
+      }
+      .t-btn.on {
+        background: rgba(196, 150, 74, .85);
+        color: #1a120a;
+      }
       #compass {
         position: absolute;
         top: max(10px, env(safe-area-inset-top));
@@ -993,6 +1056,24 @@
           </select>
         </label>
         <button type="button" id="fp-cam-btn" aria-pressed="false" aria-label="Ajuste cámara 1ª" style="pointer-events:auto;position:absolute;top:max(12px,env(safe-area-inset-top));left:max(182px,calc(env(safe-area-inset-left)+170px));z-index:6;min-width:44px;min-height:44px;padding:0 10px;border-radius:4px;border:1px solid rgba(196,165,116,.55);background:rgba(42,28,16,.9);color:#e8dcc4;font:700 13px/1 Cinzel,Palatino,serif;cursor:pointer">Cam</button>
+        <button type="button" id="fs-btn" aria-pressed="false" aria-label="Pantalla completa">⛶</button>
+        <div id="touch-controls" aria-label="Controles táctiles">
+          <div class="t-pad">
+            <span></span><button type="button" class="t-btn" data-key="KeyW" aria-label="Adelante">▲</button><span></span>
+            <button type="button" class="t-btn" data-key="KeyA" aria-label="Izquierda">◀</button>
+            <button type="button" class="t-btn" data-key="KeyS" aria-label="Atrás">▼</button>
+            <button type="button" class="t-btn" data-key="KeyD" aria-label="Derecha">▶</button>
+            <span></span><span></span><span></span>
+          </div>
+          <div class="t-acts">
+            <button type="button" class="t-btn" data-act="attack" aria-label="Atacar">⚔</button>
+            <button type="button" class="t-btn" data-act="block" aria-label="Bloquear">🛡</button>
+            <button type="button" class="t-btn" data-key="Space" aria-label="Saltar">⬆</button>
+            <button type="button" class="t-btn" data-key="ShiftLeft" aria-label="Correr / Boost">⚡</button>
+            <button type="button" class="t-btn" data-tap="KeyY" aria-label="Taxi">🚕</button>
+            <button type="button" class="t-btn" data-tap="KeyE" aria-label="Interactuar">E</button>
+          </div>
+        </div>
         <div id="fp-cam-panel" class="hidden" aria-label="TEMP cámara 1ª">
           <div class="lbl">Cámara 1ª (TEMP)</div>
           <label>eyeH <input type="range" id="fp-eyeh" min="0.8" max="1.9" step="0.01" value="1.58" /></label>
